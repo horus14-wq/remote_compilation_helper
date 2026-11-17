@@ -4418,7 +4418,9 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
             expected_exit,
             log,
         );
-        let deadline = Duration::from_secs(30);
+        // Local patch (ports 0001's artifact_probe_deadline): a fixed 30 s that a loaded worker misses made
+        // `rch jobs recover` time out and leave dead leases unsettled. Scale it like every other deadline.
+        let deadline = rch_common::timing::scale_duration(Duration::from_secs(30));
         let script = self.source_activity_rpc_script(&script, deadline);
         let command = self.worker_ssh_command_with_activity(worker, &["sh", "-s"], false);
         collect_cargo_artifact_evidence(
@@ -9680,7 +9682,8 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         // root. A missing/unreadable candidate is not evidence of compatibility.
         let cargo_target_root = self.remote_cargo_target_dir();
         let script = artifact_header_probe_script(&remote, Some(&cargo_target_root), &paths)?;
-        let deadline = Duration::from_secs(30);
+        // Local patch (ports 0001's artifact_probe_deadline): scaled like every other deadline.
+        let deadline = rch_common::timing::scale_duration(Duration::from_secs(30));
         let script = self.source_activity_rpc_script(&script, deadline);
         let mut command = self.worker_ssh_command_with_activity(worker, &["sh", "-s"], false);
         command
