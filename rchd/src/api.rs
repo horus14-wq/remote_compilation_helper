@@ -10298,7 +10298,7 @@ mod tests {
                     &expired,
                     Some(&peer),
                     "expired request".into(),
-                    Instant::now() - crate::restart_admission::MAINTENANCE_TTL,
+                    Instant::now() - crate::restart_admission::maintenance_ttl(),
                     maintenance_wall_ms(),
                 )
                 .unwrap();

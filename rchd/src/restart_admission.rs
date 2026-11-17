@@ -14,8 +14,16 @@ use std::time::{Duration, Instant};
 use tracing::info;
 use uuid::Uuid;
 
-const MAINTENANCE_TTL_MS: u64 = 30_000;
-pub(crate) const MAINTENANCE_TTL: Duration = Duration::from_millis(MAINTENANCE_TTL_MS);
+/// How long a maintenance lease lives without a renewal (local patch, 17 Nov 2026): 30 s scaled by `RCH_TIMING_SCALE`
+/// like every other deadline (120 s at the installed scale 4). A fixed 30 s lost the lease whenever one renewal reached a
+/// daemon busy with selection more than 30 s late, which reopened admission mid-drain (two drained restarts on 17 Nov).
+pub(crate) fn maintenance_ttl() -> Duration {
+    rch_common::timing::scale_duration(Duration::from_millis(30_000))
+}
+
+fn maintenance_ttl_ms() -> u64 {
+    u64::try_from(maintenance_ttl().as_millis()).unwrap_or(u64::MAX)
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct MaintenanceFence {
@@ -263,11 +271,11 @@ impl RestartAdmissionState {
                 purpose,
                 generation: self.generation,
                 acquired_unix_ms: wall_ms,
-                deadline_unix_ms: wall_ms.saturating_add(MAINTENANCE_TTL_MS),
-                remaining_ms: MAINTENANCE_TTL_MS,
+                deadline_unix_ms: wall_ms.saturating_add(maintenance_ttl_ms()),
+                remaining_ms: maintenance_ttl_ms(),
                 owner_presence: "live".into(),
             },
-            deadline: now + MAINTENANCE_TTL,
+            deadline: now + maintenance_ttl(),
         });
         self.pending_events.push(MaintenanceEvent {
             incarnation: self.incarnation.clone(),
@@ -294,8 +302,8 @@ impl RestartAdmissionState {
         if now >= lease.deadline {
             return Err("maintenance_ownership_lost");
         }
-        lease.deadline = now + MAINTENANCE_TTL;
-        lease.owner.deadline_unix_ms = wall_ms.saturating_add(MAINTENANCE_TTL_MS);
+        lease.deadline = now + maintenance_ttl();
+        lease.owner.deadline_unix_ms = wall_ms.saturating_add(maintenance_ttl_ms());
         Ok(())
     }
 
@@ -560,7 +568,7 @@ mod tests {
             if !early {
                 // A backwards wall clock and uncertain/live ownership cannot
                 // extend the fixed monotonic recovery bound.
-                assert!(state.recover_with(now + MAINTENANCE_TTL, 0, |_| presence));
+                assert!(state.recover_with(now + maintenance_ttl(), 0, |_| presence));
             }
             assert!(!state.is_closed());
             assert_eq!(
@@ -608,7 +616,7 @@ mod tests {
         state
             .renew(&fence, Some(&peer), now + Duration::from_secs(20), 1)
             .unwrap();
-        assert!(!state.recover_with(now + MAINTENANCE_TTL, u64::MAX, |_| OwnerPresence::Live));
+        assert!(!state.recover_with(now + maintenance_ttl(), u64::MAX, |_| OwnerPresence::Live));
         assert_eq!(
             state.renew(&fence, Some(&peer), now + Duration::from_secs(50), 2),
             Err("maintenance_ownership_lost")
@@ -628,7 +636,7 @@ mod tests {
             .unwrap();
         state.commit_shutdown(&fence, Some(&peer)).unwrap();
         assert!(
-            !state.recover_with(now + MAINTENANCE_TTL * 2, 1_000_000, |_| {
+            !state.recover_with(now + maintenance_ttl() * 2, 1_000_000, |_| {
                 OwnerPresence::Absent
             })
         );
