@@ -62,6 +62,14 @@ const DISK_PROBE_INTERVAL: Duration = Duration::from_secs(15);
 /// dropped and the sample just ages, exactly as without this probe.
 const DISK_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Local patch 0011: the `(interval, timeout)` the disk-only refresher runs with under timing `scale`: neither is
+/// scaled. The interval is a poll rate (a slower host needs fresher samples, not staler ones) and the timeout bounds
+/// one `df` over a warm ControlMaster (1-2 s). 0010 scaled both, which at `RCH_TIMING_SCALE=4` gave 60 s + 32 s, past
+/// the 90 s freshness limit the probe exists to stay inside.
+fn disk_probe_timing(_scale: rch_common::timing::TimingScale) -> (Duration, Duration) {
+    (DISK_PROBE_INTERVAL, DISK_PROBE_TIMEOUT)
+}
+
 /// Local patch 0010: the same build roots `rch-wkr capabilities` measures
 /// (`RCH_WKR_CANONICAL_ROOT` / `RCH_WKR_ALIAS_ROOT`, defaulting to
 /// `/data/projects` and `/dp`), each `df -P -k` only when it exists.
@@ -129,7 +137,7 @@ async fn probe_worker_disk_capacity(
     let Some(_disk_guard) = worker.try_disk_probe() else {
         return;
     };
-    let timeout = scale_duration(DISK_PROBE_TIMEOUT);
+    let (_, timeout) = disk_probe_timing(rch_common::timing::configured());
     let Some(deadline) = tokio::time::Instant::now().checked_add(timeout) else {
         return;
     };
@@ -641,7 +649,7 @@ impl HealthMonitor {
                 let disk_pool = ssh_pool.clone();
                 disk_refresher.spawn(run_disk_capacity_refresher(
                     pool.clone(),
-                    scale_duration(DISK_PROBE_INTERVAL),
+                    disk_probe_timing(rch_common::timing::configured()).0,
                     running.clone(),
                     move |worker| probe_worker_disk_capacity(worker, disk_pool.clone()),
                 ));
@@ -1813,6 +1821,24 @@ mod tests {
     /// Local patch 0010: the disk-only refresher probes every worker once per
     /// interval on its own cadence, starting immediately, and stops with the
     /// monitor. 15 s plus the 8 s probe bound stays well inside the 90 s limit.
+    /// Local patch 0011: the refresher's cadence and bound are a poll rate and a one-`df` budget, not slow-path
+    /// deadlines: at every timing scale the worst sample age they allow stays well inside the 90 s freshness limit.
+    /// At `RCH_TIMING_SCALE=4` the 0010 build scaled them to 60 s + 32 s, past the limit.
+    #[test]
+    fn disk_probe_timing_keeps_the_sample_fresh_at_every_timing_scale() {
+        let stale_after =
+            crate::disk_pressure::DiskPressurePolicyConfig::default().telemetry_stale_after;
+        for scale in [1.0, 4.0, 10.0] {
+            let (interval, timeout) =
+                disk_probe_timing(rch_common::timing::TimingScale::try_from(scale).unwrap());
+            assert_eq!(interval, DISK_PROBE_INTERVAL, "scale {scale}");
+            assert!(
+                interval + timeout <= stale_after / 3,
+                "scale {scale}: {interval:?} + {timeout:?} against {stale_after:?}"
+            );
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn disk_capacity_refresher_probes_every_worker_each_interval_until_stopped() {
         use std::sync::atomic::AtomicUsize;
