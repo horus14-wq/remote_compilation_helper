@@ -1127,7 +1127,10 @@ impl MaintenanceSignals {
     }
 }
 
-const MAINTENANCE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+// Local patch (BronzeCreek, 17 Nov 2026): was 5 s. With 12+ retrying wrappers rchd answers a control request slowly (worker_selection takes
+// 1.3-2 s each, serialised), so `rch daemon restart --drain` aborted on a missed 5 s poll within minutes and reopened admission, 30+ times
+// in a row. A drain has to outlive a busy daemon: 60 s per request.
+const MAINTENANCE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[cfg(unix)]
 async fn maintenance_request_with_peer(
