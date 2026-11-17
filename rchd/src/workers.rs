@@ -1038,6 +1038,9 @@ pub struct WorkerState {
     disk_capacity_observation: RwLock<Option<DiskCapacityObservation>>,
     /// Serialize daemon-side capability requests from health, operators and selection.
     capability_probe: tokio::sync::Mutex<()>,
+    /// Local patch 0010: serialize the cheap disk-only capacity probes, separately from the full capability probe so
+    /// neither skips the other.
+    disk_probe: tokio::sync::Mutex<()>,
     /// Cached verdicts and the probes allowed to replace them. Capability
     /// publication and reload revoke both completed and in-flight evidence.
     toolchain_preflight: RwLock<ToolchainPreflightCache>,
@@ -1223,6 +1226,7 @@ impl WorkerState {
             disk_capacity_generation: Arc::new(AtomicU64::new(0)),
             disk_capacity_observation: RwLock::new(None),
             capability_probe: tokio::sync::Mutex::new(()),
+            disk_probe: tokio::sync::Mutex::new(()),
             toolchain_preflight: RwLock::new(ToolchainPreflightCache::default()),
             pressure_assessment: RwLock::new(pressure),
             disk_slot_policy,
@@ -2368,6 +2372,81 @@ impl WorkerState {
     /// The guard releases on normal completion, error, panic or cancellation.
     pub fn try_capability_probe(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
         self.capability_probe.try_lock().ok()
+    }
+
+    /// Local patch 0010: at most one disk-only capacity probe per worker at a time; an overlapping one is skipped.
+    pub fn try_disk_probe(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        self.disk_probe.try_lock().ok()
+    }
+
+    /// Local patch 0010: publish a disk-only capacity sample (build-root free/total GiB measured by one `df`) for the
+    /// endpoint that launched it. Same fences as [`Self::publish_capabilities`] (network revision, transport
+    /// generation, endpoint identity, deadline), but it replaces nothing except the disk observation, and only when
+    /// the new sample's probe started later than the current one's, so it never makes the sample older. It does not
+    /// advance the disk-capacity generation: a full capability probe in flight still publishes, and a full probe that
+    /// published since this probe started (the generation moved) wins and this sample is dropped. Age is still counted
+    /// from this probe's start (probe duration is part of age).
+    pub(crate) async fn publish_disk_capacity(
+        &self,
+        context: CapabilityProbeContext,
+        free_gb: f64,
+        total_gb: f64,
+    ) -> bool {
+        let deadline = context.deadline;
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            return false;
+        }
+        let publication = async {
+            let config = self.config.read().await;
+            let _publication = self.network_transition.lock().await;
+            let mut disk = self.disk_capacity_observation.write().await;
+            if *self.network_changes.borrow() != context.network_revision
+                || context.current_transport_generation.load(Ordering::Acquire)
+                    != context.transport_generation
+                || self.disk_capacity_generation.load(Ordering::Acquire) != context.generation
+            {
+                return false;
+            }
+            if config.id != context.config.id
+                || config.host != context.config.host
+                || config.user != context.config.user
+                || config.identity_file != context.config.identity_file
+            {
+                return false;
+            }
+            if disk
+                .as_ref()
+                .is_some_and(|current| current.observed_at() >= context.started_at)
+            {
+                return false;
+            }
+            let Some(observation) = DiskCapacityObservation::from_capabilities(
+                config.id.to_string(),
+                &WorkerCapabilities {
+                    build_disk_free_gb: Some(free_gb),
+                    build_disk_total_gb: Some(total_gb),
+                    ..Default::default()
+                },
+                context.generation,
+                Arc::clone(&self.disk_capacity_generation),
+                context.transport_generation,
+                context.current_transport_generation,
+                context.started_at,
+            ) else {
+                return false;
+            };
+            if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                return false;
+            }
+            *disk = Some(observation);
+            true
+        };
+        match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, publication)
+                .await
+                .unwrap_or(false),
+            None => publication.await,
+        }
     }
 
     /// Test fixtures publish through the same generation-checked boundary.
@@ -8985,6 +9064,83 @@ mod tests {
             Err(DiskHeadroomRejection::Stale),
             "probe duration is part of age"
         );
+    }
+
+    /// Local patch 0010: a disk-only sample renews capacity freshness (age still
+    /// counted from its own probe's start), never replaces a newer sample,
+    /// never touches the other capability snapshots, and loses to a full
+    /// probe that published after it started.
+    #[tokio::test]
+    async fn disk_only_probe_renews_capacity_without_outliving_its_start_or_a_newer_full_probe() {
+        use crate::disk_pressure::{DiskHeadroomAdmission, DiskHeadroomRejection};
+        let worker = WorkerState::new(recovered_worker_config("disk-only", 8));
+        let caps = |free| WorkerCapabilities {
+            build_disk_free_gb: Some(free),
+            build_disk_total_gb: Some(100.0),
+            rustc_version: Some("rustc 1.0".into()),
+            ..Default::default()
+        };
+        let budget = |capacity| DiskHeadroomAdmission {
+            requested_gib: 40,
+            floor_gib: 0,
+            warm_policy: None,
+            capacity,
+        };
+        let mut full = worker.capability_probe_context().await;
+        full.started_at = Instant::now() - Duration::from_secs(91);
+        assert!(worker.publish_capabilities(full, caps(90.0)).await);
+        assert_eq!(
+            budget(worker.disk_capacity_observation().await).check("disk-only", 0),
+            Err(DiskHeadroomRejection::Stale)
+        );
+
+        let mut older = worker.capability_probe_context().await;
+        older.started_at = Instant::now() - Duration::from_secs(95);
+        assert!(
+            !worker.publish_disk_capacity(older, 80.0, 100.0).await,
+            "a sample older than the current one never replaces it"
+        );
+        let mut late = worker.capability_probe_context().await;
+        late.started_at = Instant::now() - Duration::from_secs(91);
+        late = late.with_deadline(tokio::time::Instant::now());
+        assert!(!worker.publish_disk_capacity(late, 80.0, 100.0).await);
+
+        let disk = worker.capability_probe_context().await;
+        let in_flight_full = worker.capability_probe_context().await;
+        assert!(worker.publish_disk_capacity(disk, 60.0, 100.0).await);
+        assert_eq!(
+            budget(worker.disk_capacity_observation().await).check("disk-only", 0),
+            Ok(())
+        );
+        let cached = worker.capabilities().await;
+        assert_eq!(cached.build_disk_free_gb, Some(90.0), "snapshots untouched");
+        assert_eq!(cached.rustc_version.as_deref(), Some("rustc 1.0"));
+
+        let superseded_disk = worker.capability_probe_context().await;
+        assert!(
+            worker
+                .publish_capabilities(in_flight_full, caps(55.0))
+                .await,
+            "a disk-only sample does not revoke a full probe in flight"
+        );
+        assert!(
+            !worker
+                .publish_disk_capacity(superseded_disk, 99.0, 100.0)
+                .await,
+            "a full probe that published after this probe started wins"
+        );
+        let capacity = worker.disk_capacity_observation().await;
+        let fits = |requested_gib| {
+            DiskHeadroomAdmission {
+                requested_gib,
+                floor_gib: 0,
+                warm_policy: None,
+                capacity: capacity.clone(),
+            }
+            .check("disk-only", 0)
+        };
+        assert_eq!(fits(55), Ok(()), "the full probe's 55 GiB is the sample");
+        assert!(fits(56).is_err());
     }
 
     #[tokio::test]

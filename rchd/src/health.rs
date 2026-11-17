@@ -49,6 +49,178 @@ const CAPABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(25);
 /// Threshold for degraded status (slow response).
 const DEGRADED_THRESHOLD_MS: u64 = 5000;
 
+/// Local patch 0010 (04yac): cadence of the disk-only build-capacity probe.
+///
+/// The full capability probe starts about every 60 s and takes 25-36 s under
+/// load, and a capacity sample ages from its probe's start, so the sample
+/// peaked at 71-85 s against the 90 s admission limit and crossed it under
+/// load. One `df` over the warm SSH pool takes 1-2 s, so a 15 s cadence keeps
+/// the sample under about 25 s old without relaxing the freshness rule.
+const DISK_PROBE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Local patch 0010: own bound for one disk-only probe. Past it the probe is
+/// dropped and the sample just ages, exactly as without this probe.
+const DISK_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Local patch 0010: the same build roots `rch-wkr capabilities` measures
+/// (`RCH_WKR_CANONICAL_ROOT` / `RCH_WKR_ALIAS_ROOT`, defaulting to
+/// `/data/projects` and `/dp`), each `df -P -k` only when it exists.
+fn disk_probe_command() -> String {
+    format!(
+        "for p in \"${{RCH_WKR_CANONICAL_ROOT:-{}}}\" \"${{RCH_WKR_ALIAS_ROOT:-{}}}\"; do [ -e \"$p\" ] && df -P -k \"$p\"; done; true",
+        rch_common::path_topology::DEFAULT_CANONICAL_PROJECT_ROOT,
+        rch_common::path_topology::DEFAULT_ALIAS_PROJECT_ROOT,
+    )
+}
+
+/// Local patch 0010: `(free_gib, total_gib)` of the fullest build root by free
+/// ratio, as `rch-wkr` summarizes its build samples; `None` when no data row
+/// parses, so a broken probe publishes nothing.
+fn parse_build_disk_df(stdout: &str) -> Option<(f64, f64)> {
+    const KIB_PER_GIB: f64 = 1024.0 * 1024.0;
+    let ratio = |(free, total): (f64, f64)| {
+        if total > 0.0 {
+            (free / total).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    };
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [_, total_kib, _, avail_kib, ..] = fields.as_slice() else {
+                return None;
+            };
+            let total_kib = total_kib.parse::<u64>().ok()?;
+            let avail_kib = avail_kib.parse::<u64>().ok()?;
+            Some((
+                avail_kib as f64 / KIB_PER_GIB,
+                total_kib as f64 / KIB_PER_GIB,
+            ))
+        })
+        .reduce(|current, candidate| {
+            if ratio(candidate) < ratio(current) {
+                candidate
+            } else {
+                current
+            }
+        })
+}
+
+/// Local patch 0010: one bounded disk-only probe of one worker. Skips a worker
+/// that is not admitting work, has never published a capacity sample, or is
+/// already being disk-probed. Never takes the capability-probe guard, so it
+/// neither waits for nor blocks a full probe or a selection refresh. Every
+/// failure only logs at debug: the current sample keeps aging as before.
+async fn probe_worker_disk_capacity(
+    worker: Arc<WorkerState>,
+    ssh_pool: Option<Arc<rch_common::SshPool>>,
+) {
+    if is_mock_transport(&worker)
+        || !matches!(
+            worker.status().await,
+            WorkerStatus::Healthy | WorkerStatus::Degraded
+        )
+        || worker.disk_capacity_observation().await.is_none()
+    {
+        return;
+    }
+    let Some(_disk_guard) = worker.try_disk_probe() else {
+        return;
+    };
+    let timeout = scale_duration(DISK_PROBE_TIMEOUT);
+    let Some(deadline) = tokio::time::Instant::now().checked_add(timeout) else {
+        return;
+    };
+    let context = worker
+        .capability_probe_context()
+        .await
+        .with_deadline(deadline);
+    let worker_id = context.config.id.clone();
+    let command = disk_probe_command();
+    let result = match ssh_pool {
+        Some(pool) => {
+            pool.run_with_timeout_until(&context.config, &command, timeout, deadline)
+                .await
+        }
+        None => {
+            let mut client = SshClient::new(
+                context.config.clone(),
+                SshOptions {
+                    connect_timeout: timeout,
+                    command_timeout: timeout,
+                    control_master: false,
+                    ..Default::default()
+                },
+            );
+            match client.connect_until(deadline).await {
+                Ok(()) => {
+                    let result = client
+                        .execute_with_timeout_until(&command, timeout, deadline)
+                        .await;
+                    let _ = client.disconnect().await;
+                    result
+                }
+                Err(error) => Err(error),
+            }
+        }
+    };
+    let sample = match result {
+        Ok(output) if output.success() => parse_build_disk_df(&output.stdout),
+        Ok(output) => {
+            debug!(
+                "Worker {} disk capacity probe failed: exit={}",
+                worker_id, output.exit_code
+            );
+            None
+        }
+        Err(error) => {
+            debug!("Worker {} disk capacity probe failed: {}", worker_id, error);
+            None
+        }
+    };
+    let Some((free_gib, total_gib)) = sample else {
+        return;
+    };
+    if !worker
+        .publish_disk_capacity(context, free_gib, total_gib)
+        .await
+    {
+        debug!(
+            "Worker {} disk capacity sample not published (superseded, retargeted or late)",
+            worker_id
+        );
+    }
+}
+
+/// Local patch 0010: run `probe` for every worker each `interval`, on its own
+/// cadence and independently of the health cycle. Each round waits for its
+/// bounded probes; a missed tick is delayed, never burst.
+async fn run_disk_capacity_refresher<P, F>(
+    pool: WorkerPool,
+    interval: Duration,
+    running: Arc<RwLock<bool>>,
+    probe: P,
+) where
+    P: Fn(Arc<WorkerState>) -> F,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        if !*running.read().await {
+            return;
+        }
+        let mut round = tokio::task::JoinSet::new();
+        for worker in pool.all_workers().await {
+            round.spawn(probe(worker));
+        }
+        while round.join_next().await.is_some() {}
+    }
+}
+
 fn duration_millis_u64(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
@@ -462,6 +634,18 @@ impl HealthMonitor {
             let healthy_probe_limit = Arc::new(Semaphore::new(4));
             let recovery_probe_limit = Arc::new(Semaphore::new(12));
             let mut probes = tokio::task::JoinSet::new();
+            // Local patch 0010: the disk-only capacity refresher lives and dies
+            // with this monitor (a JoinSet aborts its task on drop).
+            let mut disk_refresher = tokio::task::JoinSet::new();
+            {
+                let disk_pool = ssh_pool.clone();
+                disk_refresher.spawn(run_disk_capacity_refresher(
+                    pool.clone(),
+                    scale_duration(DISK_PROBE_INTERVAL),
+                    running.clone(),
+                    move |worker| probe_worker_disk_capacity(worker, disk_pool.clone()),
+                ));
+            }
             let mut next_panel = tokio::time::Instant::now();
 
             info!(
@@ -472,6 +656,7 @@ impl HealthMonitor {
             'monitor: loop {
                 if !*running.read().await {
                     info!("Health monitor stopping");
+                    disk_refresher.shutdown().await;
                     probes.shutdown().await;
                     break;
                 }
@@ -1624,6 +1809,78 @@ mod tests {
     use rch_common::test_guard;
     use rch_common::{WorkerConfig, WorkerId};
     use std::sync::OnceLock;
+
+    /// Local patch 0010: the disk-only refresher probes every worker once per
+    /// interval on its own cadence, starting immediately, and stops with the
+    /// monitor. 15 s plus the 8 s probe bound stays well inside the 90 s limit.
+    #[tokio::test(start_paused = true)]
+    async fn disk_capacity_refresher_probes_every_worker_each_interval_until_stopped() {
+        use std::sync::atomic::AtomicUsize;
+        assert!(
+            DISK_PROBE_INTERVAL + DISK_PROBE_TIMEOUT
+                < crate::disk_pressure::DiskPressurePolicyConfig::default().telemetry_stale_after
+        );
+        let pool = WorkerPool::new();
+        for id in ["disk-a", "disk-b"] {
+            pool.add_worker(WorkerConfig {
+                id: WorkerId::new(id),
+                total_slots: 1,
+                ..Default::default()
+            })
+            .await;
+        }
+        let probes = Arc::new(AtomicUsize::new(0));
+        let running = Arc::new(RwLock::new(true));
+        let counter = Arc::clone(&probes);
+        let refresher = tokio::spawn(run_disk_capacity_refresher(
+            pool,
+            Duration::from_secs(15),
+            Arc::clone(&running),
+            move |_worker| {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+        ));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(probes.load(Ordering::SeqCst), 2, "first round runs at once");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            10,
+            "rounds at 0, 15, 30, 45 and 60 s"
+        );
+        *running.write().await = false;
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        assert!(refresher.is_finished());
+        assert_eq!(probes.load(Ordering::SeqCst), 10);
+    }
+
+    /// Local patch 0010: the disk-only probe reports the fullest build root by
+    /// free ratio in GiB, as `rch-wkr` does, and nothing when no row parses.
+    #[test]
+    fn build_disk_df_parse_picks_the_fullest_root_and_rejects_garbage() {
+        let gib = 1024 * 1024;
+        let two_roots = format!(
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+             /dev/sda1 {} 0 {} 50% /data\n\
+             Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+             /dev/sdb1 {} 0 {} 80% /dp\n",
+            1000 * gib,
+            500 * gib,
+            100 * gib,
+            20 * gib,
+        );
+        assert_eq!(parse_build_disk_df(&two_roots), Some((20.0, 100.0)));
+        assert_eq!(parse_build_disk_df(""), None);
+        assert_eq!(
+            parse_build_disk_df("df: /x: No such file or directory\n"),
+            None
+        );
+        assert!(disk_probe_command().contains("RCH_WKR_CANONICAL_ROOT:-/data/projects"));
+        assert!(disk_probe_command().contains("RCH_WKR_ALIAS_ROOT:-/dp"));
+    }
 
     #[test]
     fn capability_tool_argument_is_absent_without_declarations_and_quoted_with_them() {

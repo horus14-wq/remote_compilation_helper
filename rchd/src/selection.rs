@@ -2434,7 +2434,9 @@ impl WorkerSelector {
             return false;
         }
         let mut handles = Vec::with_capacity(excluded.len());
+        let mut probed = Vec::with_capacity(excluded.len());
         for worker in excluded {
+            probed.push(worker.config.read().await.id.clone());
             let worker = Arc::clone(worker);
             let ssh_pool = self.ssh_pool.clone();
             handles.push(tokio::spawn(async move {
@@ -2457,10 +2459,25 @@ impl WorkerSelector {
         // missing facts. Without this bound, concurrent selections each waited a full SSH probe (1 s or more) and
         // refused with "all workers failed preflight checks" under many simultaneous clients.
         let refresh_deadline = tokio::time::Instant::now() + SELECTION_REFRESH_BUDGET;
-        for handle in handles {
-            let Ok(Ok(Some((worker, capabilities)))) =
-                tokio::time::timeout_at(refresh_deadline, handle).await
-            else {
+        for (handle, probed_id) in handles.into_iter().zip(probed) {
+            let answer = tokio::time::timeout_at(refresh_deadline, handle).await;
+            let Ok(Ok(Some((worker, capabilities)))) = answer else {
+                // Local patch 0010: a refresh that recovers nothing leaves this worker excluded for its stale or
+                // missing facts (e.g. disk_headroom); with no other worker the request is refused. Say why in the journal.
+                info!(
+                    "Worker {} capability refresh for admission recovered nothing ({}); it stays excluded for {}",
+                    probed_id,
+                    if answer.is_err() {
+                        "no answer within the selection refresh budget"
+                    } else {
+                        "the probe failed"
+                    },
+                    if component_request.is_some() {
+                        "the missing rustup component"
+                    } else {
+                        "stale or missing capability facts"
+                    }
+                );
                 continue;
             };
             if requirements
