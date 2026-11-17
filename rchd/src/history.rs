@@ -497,11 +497,15 @@ pub struct BuildHistory {
     records: RwLock<VecDeque<BuildRecord>>,
     /// Active builds (in-flight).
     active: RwLock<HashMap<u64, ActiveBuildState>>,
-    /// Latest release of a positive remote disk budget. Access only while
-    /// holding `active`, so completion cannot race admission's capacity check.
-    /// Transient: startup loads history before probing workers, and WorkerState
-    /// never restores capacity observations from disk.
-    disk_budget_completed_at: Mutex<HashMap<String, Instant>>,
+    /// Recent releases of positive remote disk budgets per worker: when and how
+    /// many GiB. A release does not free its bytes, so a capacity sample that
+    /// started at or before a release still counts that release as occupied
+    /// (local patch, 17 Nov 2026: the old rule refused every such sample, and with
+    /// builds finishing continually no probe was ever new enough). Access only
+    /// while holding `active`, so completion cannot race admission's capacity
+    /// check. Transient: startup loads history before probing workers, and
+    /// WorkerState never restores capacity observations from disk.
+    disk_budget_completed_at: Mutex<HashMap<String, Vec<(Instant, u64)>>>,
     /// Failed remote builds whose client lease may still own worker source
     /// (bd-jqhno). Rebuilt from recent terminal receipts after a restart.
     source_fences: Mutex<Vec<SourceFence>>,
@@ -1446,11 +1450,24 @@ impl BuildHistory {
             floor_gib,
             ..disk.clone()
         };
-        disk.check_after_completion(
+        // Releases at or after the sample's start are bytes the sample saw as used and nothing has re-measured since:
+        // count them as still occupied. If the sample covers them as well, it funds the request; if it only would once
+        // a newer probe confirms the space came back, the answer stays `Stale`, exactly as before, so the inline
+        // capability refresh and the queued waiter keep their behaviour.
+        let unprobed = unprobed_released_gib(
+            completed.get(worker_id).map(Vec::as_slice),
+            disk.capacity.as_ref(),
+        );
+        match disk.check_after_completion(
             worker_id,
-            reserved_disk_headroom(active, worker_id),
-            completed.get(worker_id).copied(),
-        )
+            reserved_disk_headroom(active, worker_id).saturating_add(unprobed),
+            None,
+        ) {
+            Err(DiskHeadroomRejection::Insufficient { .. }) if unprobed > 0 => {
+                Err(DiskHeadroomRejection::Stale)
+            }
+            other => other,
+        }
     }
 
     /// Record a heartbeat/progress update for an active build.
@@ -3496,13 +3513,20 @@ impl BuildHistory {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(build_id, receipt);
-        if state.location == BuildLocation::Remote && active_disk_reservation_gib(state) > 0 {
-            // Keep the old sample fenced before releasing `active`: completed
-            // output still occupies disk even though its reservation is gone.
-            self.disk_budget_completed_at
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(state.worker_id.clone(), Instant::now());
+        let released_gib = active_disk_reservation_gib(state);
+        if state.location == BuildLocation::Remote && released_gib > 0 {
+            // Record the release before releasing `active`: completed output
+            // still occupies disk even though its reservation is gone, so every
+            // older sample keeps counting it until a newer probe measures it.
+            record_disk_budget_release(
+                &mut self
+                    .disk_budget_completed_at
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+                &state.worker_id,
+                Instant::now(),
+                released_gib,
+            );
         }
         if let Some(fence) = SourceFence::from_record(&record, wrapper, Instant::now()) {
             let mut fences = self.source_fences.lock().unwrap_or_else(|e| e.into_inner());
@@ -3777,6 +3801,34 @@ fn prune_terminal_receipts(
 /// Learned footprints live beside the history log (`history.footprints.json`).
 fn footprint_path(history_path: &Path) -> PathBuf {
     history_path.with_extension("footprints.json")
+}
+
+/// Remember one released disk budget. Releases older than the telemetry staleness window are dropped: any sample that
+/// started before them is itself too old to fund admission, so they can no longer change an answer.
+fn record_disk_budget_release(
+    released: &mut HashMap<String, Vec<(Instant, u64)>>,
+    worker_id: &str,
+    at: Instant,
+    gib: u64,
+) {
+    let window = crate::disk_pressure::DiskPressurePolicyConfig::default().telemetry_stale_after;
+    let list = released.entry(worker_id.to_owned()).or_default();
+    list.retain(|(when, _)| at.saturating_duration_since(*when) <= window);
+    list.push((at, gib));
+}
+
+/// The GiB released at or after `capacity` started: still occupied as far as that sample knows.
+fn unprobed_released_gib(
+    released: Option<&[(Instant, u64)]>,
+    capacity: Option<&crate::disk_pressure::DiskCapacityObservation>,
+) -> u64 {
+    let (Some(released), Some(capacity)) = (released, capacity) else {
+        return 0;
+    };
+    released
+        .iter()
+        .filter(|(when, _)| *when >= capacity.observed_at())
+        .fold(0u64, |sum, (_, gib)| sum.saturating_add(*gib))
 }
 
 fn reserved_disk_headroom(active: &HashMap<u64, ActiveBuildState>, worker_id: &str) -> u64 {
@@ -7000,6 +7052,50 @@ mod tests {
         assert!(disk_budget_admit_snapshot(&history, "fits", "worker", remaining).is_some());
         assert_eq!(history.reserved_disk_headroom_gib("worker"), 20);
         assert_eq!(history.reserved_disk_headroom_gib("other-worker"), 80);
+    }
+
+    /// Local patch (17 Nov 2026): a sample taken before a release still funds a request when it covers the released
+    /// budget as well, which it counts as occupied. Builds finishing continually used to leave every sample "stale" and
+    /// refuse admission (`disk_headroom=1`) on a worker with plenty of space. A request the sample covers only if the
+    /// released bytes came back stays `Stale`, so it still waits for a newer probe.
+    #[tokio::test]
+    async fn a_sample_older_than_a_release_still_funds_what_it_covers_with_the_release_counted() {
+        let history = BuildHistory::new(10);
+        let request = |gib| DiskHeadroomAdmission {
+            requested_gib: gib,
+            floor_gib: 10,
+            warm_policy: None,
+            capacity: Some(crate::disk_pressure::DiskCapacityObservation::fixture(
+                "worker",
+                200.0,
+                Duration::ZERO,
+            )),
+        };
+        let before = request(30);
+        let first = disk_budget_admit_snapshot(&history, "a", "worker", before.clone()).unwrap();
+        finish_owned(&history, &first, 0);
+        assert_eq!(history.reserved_disk_headroom_gib("worker"), 0);
+        // 30 released (still counted) + 30 requested + 10 floor = 70 <= 200.
+        assert!(
+            history.check_disk_headroom("worker", &before).is_ok(),
+            "an older sample with room for the release too funds the request"
+        );
+        // 30 released + 170 requested + 10 floor = 210 > 200: only a newer probe could show the space came back.
+        assert_eq!(
+            history.check_disk_headroom(
+                "worker",
+                &DiskHeadroomAdmission {
+                    requested_gib: 170,
+                    ..before.clone()
+                }
+            ),
+            Err(DiskHeadroomRejection::Stale)
+        );
+        // Without the release counted, the same request would have fit: 170 + 10 = 180 <= 200.
+        assert!(
+            disk_budget_admit_snapshot(&history, "big", "worker", request(170)).is_some(),
+            "a sample newer than the release measures the space itself"
+        );
     }
 
     #[tokio::test]

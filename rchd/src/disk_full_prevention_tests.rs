@@ -1181,8 +1181,21 @@ mod tests {
         worker.release_slots(1).await;
         assert_eq!(worker.used_slots(), 0);
         assert_eq!(restored.reserved_disk_headroom_gib("large-disk"), 0);
+        // Local patch (17 Nov 2026): completion releases ownership, not the bytes left by the build, so the sample taken
+        // before it still counts the released 12 GiB as occupied: 12 + 8 = 20 <= 30 is funded, while 12 + 19 = 31 > 30
+        // would need the space back and stays Stale until a newer probe measures it.
+        assert!(
+            restored.check_disk_headroom("large-disk", &request).is_ok(),
+            "the released 12 GiB are still charged against the old sample"
+        );
         assert_eq!(
-            restored.check_disk_headroom("large-disk", &request),
+            restored.check_disk_headroom(
+                "large-disk",
+                &DiskHeadroomAdmission {
+                    requested_gib: 19,
+                    ..request.clone()
+                }
+            ),
             Err(DiskHeadroomRejection::Stale),
             "completion releases ownership, not the bytes left by the build"
         );
