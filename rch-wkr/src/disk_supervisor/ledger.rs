@@ -617,25 +617,33 @@ pub(super) fn boot_identity() -> Result<String> {
 
 #[cfg(any(target_os = "linux", test))]
 fn parse_linux_process(data: &str, expected_pid: u32) -> Result<ProcessRecord> {
-    let invalid = || Failure::unavailable("incomplete kernel process record");
-    let (prefix, tail) = data.rsplit_once(") ").ok_or_else(invalid)?;
-    let (pid, _) = prefix.split_once(" (").ok_or_else(invalid)?;
+    // Local patch 0013 (2cc7f): every rejection keeps the INCOMPLETE_RECORD prefix that ledgers and runbooks match,
+    // and names the check that failed, so the next occurrence says which.
+    let invalid = |check: &str| Failure::unavailable(format!("{INCOMPLETE_RECORD} ({check})"));
+    let (prefix, tail) = data
+        .rsplit_once(") ")
+        .ok_or_else(|| invalid("no end of command name"))?;
+    let (pid, _) = prefix
+        .split_once(" (")
+        .ok_or_else(|| invalid("no start of command name"))?;
     if pid.parse::<u32>().ok() != Some(expected_pid) || expected_pid == 0 {
-        return Err(invalid());
+        return Err(invalid(&format!("pid {pid:.12} for {expected_pid}")));
     }
     let fields: Vec<_> = tail.split_whitespace().collect();
     if fields.len() < 20 {
-        return Err(invalid());
+        return Err(invalid(&format!("{} fields", fields.len())));
     }
     let state = match fields[0] {
         "R" | "S" | "D" | "T" | "t" | "K" | "W" | "P" | "I" | "Z" | "X" | "x" => {
             fields[0].as_bytes()[0] as char
         }
-        _ => return Err(invalid()),
+        other => return Err(invalid(&format!("state {other:.4}"))),
     };
-    let parent = fields[1].parse::<u32>().map_err(|_| invalid())?;
-    let group = fields[2].parse::<u32>().map_err(|_| invalid())?;
-    let start = fields[19].parse::<u64>().map_err(|_| invalid())?;
+    let parent = fields[1].parse::<u32>().map_err(|_| invalid("parent"))?;
+    let group = fields[2].parse::<u32>().map_err(|_| invalid("group"))?;
+    let start = fields[19]
+        .parse::<u64>()
+        .map_err(|_| invalid("start time"))?;
     Ok(ProcessRecord {
         pid: expected_pid,
         parent,
@@ -652,8 +660,37 @@ fn process_disappeared(error: &Failure) -> bool {
     error.reason == "process_absent"
 }
 
+/// Local patch 0013: the detail prefix of a malformed kernel process record.
+#[cfg(any(target_os = "linux", test))]
+const INCOMPLETE_RECORD: &str = "incomplete kernel process record";
+
 #[cfg(target_os = "linux")]
 fn read_process(path: &Path, pid: u32) -> Result<ProcessRecord> {
+    reread_incomplete_once(path, || read_process_once(path, pid))
+}
+
+/// Local patch 0013 (2cc7f): an incomplete record is read once more before the build is failed. A record that
+/// vanished meanwhile is census churn (as ENOENT/ESRCH already are); a complete one is used; one still incomplete fails
+/// closed as before, its detail naming the path and what was read.
+#[cfg(any(target_os = "linux", test))]
+fn reread_incomplete_once(
+    path: &Path,
+    mut read: impl FnMut() -> Result<ProcessRecord>,
+) -> Result<ProcessRecord> {
+    let incomplete = |error: &Failure| error.detail.starts_with(INCOMPLETE_RECORD);
+    match read() {
+        Err(first) if incomplete(&first) => read().map_err(|mut error| {
+            if incomplete(&error) {
+                error.detail = format!("{} at {} (twice)", error.detail, path.display());
+            }
+            error
+        }),
+        other => other,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_process_once(path: &Path, pid: u32) -> Result<ProcessRecord> {
     // Opening a retained /proc descriptor may return ESRCH from read after
     // exit, not only ENOENT from open. Both are normal census churn.
     match File::open(path) {
@@ -686,6 +723,13 @@ fn read_process_record(reader: impl io::Read, pid: u32) -> Result<ProcessRecord>
             .map_err(|_| Failure::unavailable("invalid kernel process record"))?,
         pid,
     )
+    .map_err(|mut error| {
+        // Local patch 0013: how much the kernel returned (an empty read and a cut-off one differ).
+        if error.detail.starts_with(INCOMPLETE_RECORD) {
+            error.detail = format!("{}, {} bytes", error.detail, bytes.len());
+        }
+        error
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -1741,6 +1785,90 @@ mod tests {
             );
         }
         assert!(parse_linux_process("457 (worker) S 1", 457).is_err());
+    }
+
+    /// Local patch 0013 (2cc7f): an incomplete record names the failed check, is read once more, and fails closed
+    /// with its path only when the second read is incomplete too; a record gone by then is churn.
+    #[test]
+    fn an_incomplete_kernel_record_names_its_check_and_is_read_once_more_before_failing() {
+        let detail = |data: &str| parse_linux_process(data, 457).unwrap_err().detail;
+        assert_eq!(
+            detail(""),
+            format!("{INCOMPLETE_RECORD} (no end of command name)")
+        );
+        assert_eq!(
+            detail("457 (worker) S 1"),
+            format!("{INCOMPLETE_RECORD} (2 fields)")
+        );
+        let mut fields = vec!["0"; 20];
+        fields[0] = "S";
+        fields[19] = "789";
+        let good = format!("457 (worker) {}", fields.join(" "));
+        assert_eq!(
+            detail(&good.replacen("457", "458", 1)),
+            format!("{INCOMPLETE_RECORD} (pid 458 for 457)")
+        );
+        fields[0] = "Q";
+        assert_eq!(
+            detail(&format!("457 (worker) {}", fields.join(" "))),
+            format!("{INCOMPLETE_RECORD} (state Q)")
+        );
+
+        let path = Path::new("/proc/457/stat");
+        let mut reads = [String::new(), good.clone()].into_iter();
+        let record =
+            reread_incomplete_once(path, || parse_linux_process(&reads.next().unwrap(), 457));
+        assert_eq!(
+            record.unwrap().start.as_deref(),
+            Some("789"),
+            "the second, complete read is used"
+        );
+
+        let mut calls = 0;
+        let gone = reread_incomplete_once(path, || {
+            calls += 1;
+            if calls == 1 {
+                parse_linux_process("", 457)
+            } else {
+                Err(Failure::new("process_absent", 0, 0, "process exited"))
+            }
+        });
+        assert_eq!(
+            gone.unwrap_err().reason,
+            "process_absent",
+            "vanished by the re-read: churn"
+        );
+
+        let mut calls = 0;
+        let twice = reread_incomplete_once(path, || {
+            calls += 1;
+            parse_linux_process("", 457)
+        })
+        .unwrap_err();
+        assert_eq!(calls, 2, "read exactly once more");
+        assert_eq!(twice.reason, "monitor_unavailable", "still fails closed");
+        assert!(twice.detail.starts_with(INCOMPLETE_RECORD));
+        assert!(
+            twice.detail.ends_with("at /proc/457/stat (twice)"),
+            "{}",
+            twice.detail
+        );
+
+        let mut calls = 0;
+        let other = reread_incomplete_once(path, || {
+            calls += 1;
+            Err(Failure::unavailable("oversized kernel process record"))
+        });
+        assert!(other.is_err());
+        assert_eq!(calls, 1, "only an incomplete record is re-read");
+
+        #[cfg(target_os = "linux")]
+        assert!(
+            read_process_record(&b"457 (w"[..], 457)
+                .unwrap_err()
+                .detail
+                .ends_with(", 6 bytes")
+        );
     }
 
     #[cfg(target_os = "linux")]
