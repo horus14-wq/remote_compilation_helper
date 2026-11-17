@@ -118,6 +118,9 @@ pub struct WorkerStatusFromApi {
     /// Whether the latest telemetry sample is fresh enough for high-confidence decisions.
     #[serde(default)]
     pub pressure_telemetry_fresh: Option<bool>,
+    /// Local patch 0011: age of the build-disk capacity sample admission checks, if reported.
+    #[serde(default)]
+    pub disk_capacity_age_secs: Option<u64>,
     /// Active temporary-bypass record, if this worker is currently quarantined
     /// on the transient-eligibility axis (bd-session-history-remediation-ocv9i.1.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1930,6 +1933,7 @@ mod tests {
             pressure_memory_pressure: None,
             pressure_telemetry_age_secs: None,
             pressure_telemetry_fresh: None,
+            disk_capacity_age_secs: None,
             bypass: None,
             admin_disable: None,
         }

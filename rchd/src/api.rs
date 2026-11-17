@@ -371,6 +371,9 @@ pub struct WorkerStatusInfo {
     pub pressure_telemetry_age_secs: Option<u64>,
     /// Whether the latest telemetry sample is fresh enough for high-confidence policy decisions.
     pub pressure_telemetry_fresh: bool,
+    /// Local patch 0011: age in seconds of the build-disk capacity sample admission checks (counted from its probe's
+    /// start; refreshed by the disk-only probe), if any. Not the pressure telemetry age above.
+    pub disk_capacity_age_secs: Option<u64>,
     /// Active temporary-bypass record for this worker, if it is currently
     /// quarantined on the transient-eligibility axis. `None` for healthy or
     /// admin-disabled workers. Surfaces the bypass reason, next probe, backoff,
@@ -5787,6 +5790,10 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
             pressure_memory_pressure: pressure.memory_pressure,
             pressure_telemetry_age_secs: pressure.telemetry_age_secs,
             pressure_telemetry_fresh: pressure.telemetry_fresh,
+            disk_capacity_age_secs: worker
+                .disk_capacity_observation()
+                .await
+                .map(|sample| sample.observed_at().elapsed().as_secs()),
             bypass: bypass_store.get(&worker_id).cloned(),
             admin_disable: admin_disable.clone(),
         });
@@ -11942,6 +11949,7 @@ mod tests {
             pressure_memory_pressure: Some(44.0),
             pressure_telemetry_age_secs: Some(7),
             pressure_telemetry_fresh: true,
+            disk_capacity_age_secs: Some(3),
             bypass: None,
             admin_disable: None,
         };
@@ -17126,6 +17134,20 @@ mod tests {
             .get(&WorkerId::new("worker1"))
             .await
             .expect("worker should exist");
+        // Local patch 0011: the capacity sample's own age, distinct from the pressure age, is reported.
+        let probe = worker.capability_probe_context().await;
+        assert!(
+            worker
+                .publish_capabilities(
+                    probe,
+                    rch_common::WorkerCapabilities {
+                        build_disk_free_gb: Some(50.0),
+                        build_disk_total_gb: Some(100.0),
+                        ..Default::default()
+                    },
+                )
+                .await
+        );
         worker
             .set_pressure_assessment(PressureAssessment {
                 state: PressureState::Warning,
@@ -17165,6 +17187,11 @@ mod tests {
         assert_eq!(worker.pressure_memory_pressure, Some(44.0));
         assert_eq!(worker.pressure_telemetry_age_secs, Some(8));
         assert!(worker.pressure_telemetry_fresh);
+        assert!(
+            worker.disk_capacity_age_secs.is_some_and(|age| age < 5),
+            "the capacity sample is fresh while the pressure age is 8: {:?}",
+            worker.disk_capacity_age_secs
+        );
     }
 
     #[tokio::test]

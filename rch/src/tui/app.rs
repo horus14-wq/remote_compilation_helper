@@ -917,6 +917,7 @@ mod tests {
             pressure_memory_pressure: None,
             pressure_telemetry_age_secs: None,
             pressure_telemetry_fresh: None,
+            disk_capacity_age_secs: None,
             bypass: None,
             admin_disable: None,
         }

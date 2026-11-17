@@ -1818,9 +1818,6 @@ mod tests {
     use rch_common::{WorkerConfig, WorkerId};
     use std::sync::OnceLock;
 
-    /// Local patch 0010: the disk-only refresher probes every worker once per
-    /// interval on its own cadence, starting immediately, and stops with the
-    /// monitor. 15 s plus the 8 s probe bound stays well inside the 90 s limit.
     /// Local patch 0011: the refresher's cadence and bound are a poll rate and a one-`df` budget, not slow-path
     /// deadlines: at every timing scale the worst sample age they allow stays well inside the 90 s freshness limit.
     /// At `RCH_TIMING_SCALE=4` the 0010 build scaled them to 60 s + 32 s, past the limit.
@@ -1839,6 +1836,9 @@ mod tests {
         }
     }
 
+    /// Local patch 0010: the disk-only refresher probes every worker once per
+    /// interval on its own cadence, starting immediately, and stops with the
+    /// monitor. 15 s plus the 8 s probe bound stays well inside the 90 s limit.
     #[tokio::test(start_paused = true)]
     async fn disk_capacity_refresher_probes_every_worker_each_interval_until_stopped() {
         use std::sync::atomic::AtomicUsize;
