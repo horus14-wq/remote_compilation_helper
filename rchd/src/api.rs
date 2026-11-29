@@ -11571,23 +11571,11 @@ mod tests {
         let request = source_fence_test_request(crate::history::observable_test_process_id());
         // Source settlement restores the lane. The disk reading taken on
         // restart still predates the release of the previous build's budget.
-        let stale = handle_select_worker(&ctx, request.clone(), false, None)
-            .await
-            .unwrap();
-        assert!(stale.worker.is_none());
-        assert_eq!(
-            stale.reason,
-            SelectionReason::NoAdmissibleWorkers("disk_headroom=1".into())
-        );
-        assert!(
-            stale.diagnostics.unwrap().workers[0]
-                .reason_codes
-                .iter()
-                .any(|code| code == "disk_headroom_stale")
-        );
+        // Local patch (6c57db13): that reading covers this request with the
+        // released bytes still charged, so it funds it without a new probe
+        // (upstream answers disk_headroom_stale until one arrives).
         assert!(ctx.history.active_builds().is_empty());
         assert_eq!(worker.used_slots(), 0);
-        set_test_build_disk(&ctx.pool, "worker1", 100.0).await;
         let admitted = handle_select_worker(&ctx, request, false, None)
             .await
             .unwrap();
