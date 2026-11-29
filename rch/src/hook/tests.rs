@@ -5801,6 +5801,27 @@ async fn retry_custody_deduplicates_refusals_and_cannot_complete_a_new_attempt()
 
 #[cfg(unix)]
 #[test]
+fn job_journal_directory_is_private_even_under_a_group_write_umask() {
+    use std::os::unix::fs::MetadataExt;
+    let root = tempfile::tempdir().unwrap();
+    // An existing job-leases made by `create_dir_all` under umask 002.
+    let existing = root.path().join("existing");
+    std::fs::create_dir(&existing).unwrap();
+    std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let fresh = root.path().join("fresh/job-leases");
+    for directory in [&existing, &fresh] {
+        let writer = DurableLeaseWriter::create_in(directory, "cargo build", false, true).unwrap();
+        // The publication journal beside the lease refuses mode & 0o022.
+        let mode = std::fs::metadata(directory).unwrap().mode() & 0o7777;
+        assert_eq!(mode & 0o022, 0, "{} is mode {mode:o}", directory.display());
+        drop(writer);
+    }
+    assert_eq!(std::fs::metadata(&existing).unwrap().mode() & 0o7777, 0o755);
+    assert_eq!(std::fs::metadata(&fresh).unwrap().mode() & 0o7777, 0o700);
+}
+
+#[cfg(unix)]
+#[test]
 fn retry_custody_preserves_direct_readmission_and_leaves_first_admission_unarchived() {
     let directory = tempfile::Builder::new()
         .disable_cleanup(true)

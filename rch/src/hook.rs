@@ -2391,6 +2391,36 @@ fn absolute_lease_path(path: PathBuf) -> anyhow::Result<PathBuf> {
     }
 }
 
+/// The publication journal lives beside the job journals and refuses a group- or
+/// world-writable directory, so a plain `create_dir_all` under umask 002 failed every
+/// published build with "unsafe publication journal directory" (local patch).
+/// Create the directory private; take group/other write off one this user owns.
+/// Another owner or a symlink is left alone for the journal's own checks to refuse.
+#[cfg(unix)]
+fn private_job_journal_directory(directory: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)
+        .with_context(|| format!("create job journal directory {}", directory.display()))?;
+    let metadata = std::fs::symlink_metadata(directory)?;
+    let mode = metadata.mode() & 0o7777;
+    if metadata.is_dir()
+        && metadata.uid() == rustix::process::geteuid().as_raw()
+        && mode & 0o022 != 0
+    {
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode & !0o022))
+            .with_context(|| {
+                format!(
+                    "remove group/other write from job journal directory {} (mode {mode:o})",
+                    directory.display()
+                )
+            })?;
+    }
+    Ok(())
+}
+
 impl DurableLeaseWriter {
     pub(crate) fn load(wrapper_id: &str) -> anyhow::Result<Self> {
         anyhow::ensure!(
@@ -2734,7 +2764,7 @@ impl DurableLeaseWriter {
         lease.process_birth = process_birth;
         #[cfg(unix)]
         let recovery_ownership = {
-            std::fs::create_dir_all(path.parent().context("job journal has no parent")?)?;
+            private_job_journal_directory(path.parent().context("job journal has no parent")?)?;
             let ownership =
                 Arc::new(transfer_orchestration::recovery::recovery_owner::acquire_gate(&path)?);
             ownership.initialize(&serde_json::to_vec_pretty(&lease)?)?;

@@ -276,7 +276,10 @@ impl JournalRef {
         let owner = rustix::process::geteuid().as_raw();
         ensure!(
             metadata.is_dir() && metadata.uid() == owner && metadata.mode() & 0o022 == 0,
-            "unsafe publication journal directory"
+            "unsafe publication journal directory (mode {:o}, owner {}): it must be owned by uid {owner} \
+             and not group- or world-writable",
+            metadata.mode() & 0o7777,
+            metadata.uid()
         );
         let name = format!(
             "{NAME_PREFIX}{}{NAME_SUFFIX}",
