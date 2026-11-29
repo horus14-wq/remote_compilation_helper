@@ -16,6 +16,12 @@ fn hash(bytes: &str) -> String {
 impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
+        // tempdir() honours the umask (775 under 002), which the journal rightly refuses.
+        std::fs::set_permissions(
+            root.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
         let directory = File::open(root.path()).unwrap();
         Self {
             root,
