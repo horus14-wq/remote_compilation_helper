@@ -2686,14 +2686,16 @@ impl WorkerSelector {
             }
 
             let capabilities = worker.capabilities().await;
+            // Local patch: these three refuse the job outright ("all workers failed preflight
+            // checks") once every worker is out, so the reason is logged at info, not debug.
             if let Some(reason) = requirements.tool_mismatch(&capabilities) {
-                debug!("Worker {} excluded: {}", worker_id, reason);
+                info!("Worker {} excluded: {}", worker_id, reason);
                 metrics::inc_reliability_error("selection", "required_tool_missing");
                 filtered_by_hard_preflight += 1;
                 continue;
             }
             if let Some(reason) = requirements.component_mismatch(&capabilities) {
-                debug!("Worker {} excluded: {}", worker_id, reason);
+                info!("Worker {} excluded: {}", worker_id, reason);
                 metrics::inc_reliability_error("selection", "toolchain_component_missing");
                 filtered_by_hard_preflight += 1;
                 filtered_by_component += 1;
@@ -2704,7 +2706,7 @@ impl WorkerSelector {
                 .toolchain_preflight_failure(worker.as_ref(), &requirements)
                 .await
             {
-                debug!(
+                info!(
                     "Worker {} excluded: toolchain preflight failed ({})",
                     worker_id, reason
                 );

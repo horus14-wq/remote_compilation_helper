@@ -589,6 +589,11 @@ fn normalize_reliability_error_kind_label(error_kind: &str) -> &'static str {
         "preflight_blocked" => "preflight_blocked",
         "critical_pressure" => "critical_pressure",
         "quarantined" => "quarantined",
+        // Local patch: the selection gates that refuse a job each get their own label.
+        "required_tool_missing" => "required_tool_missing",
+        "toolchain_component_missing" => "toolchain_component_missing",
+        "toolchain_preflight_failed" => "toolchain_preflight_failed",
+        "capacity_degraded_admission" => "capacity_degraded_admission",
         _ => "other",
     }
 }
