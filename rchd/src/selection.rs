@@ -62,6 +62,10 @@ const TOOLCHAIN_PREFLIGHT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// only candidate (the reactive SIGILL quarantine handles actual faults).
 const PRE_V3_MICROARCH_PENALTY: f64 = 0.5;
 const TOOLCHAIN_PREFLIGHT_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+/// A probe whose ticket was revoked or whose flight was cancelled proved nothing about the worker.
+const TOOLCHAIN_PREFLIGHT_SUPERSEDED: &str = "toolchain_preflight_superseded";
+/// Fresh probes one selection may start after its probe was superseded (local patch), all within the same deadline.
+const TOOLCHAIN_PREFLIGHT_SUPERSEDED_RETRIES: u32 = 2;
 /// How long one selection waits for a capability refresh it triggered (local patch). Not scaled by RCH_TIMING_SCALE:
 /// the probe itself keeps its own, longer timeout and finishes in the background.
 const SELECTION_REFRESH_BUDGET: Duration = Duration::from_secs(4);
@@ -3483,11 +3487,38 @@ impl WorkerSelector {
         requirements: &ExecutionRequirements<'_>,
     ) -> Option<String> {
         let toolchain_name = requirements.preflight_toolchain()?;
-
-        coalesced_toolchain_preflight_with(worker, toolchain_name, |endpoint, deadline| {
-            probe_worker_toolchain(endpoint, toolchain_name, self.ssh_pool.as_ref(), deadline)
-        })
-        .await
+        let Some(deadline) = toolchain_preflight_deadline() else {
+            return Some("toolchain_preflight_timeout".to_string());
+        };
+        // Local patch: every capability publication invalidates toolchain
+        // verdicts and cancels in-flight probes (WorkerState::publish_capabilities).
+        // A probe superseded that way says nothing about the worker, and refusing
+        // on it turned a health tick into rc 103 "all workers failed preflight
+        // checks". Probe again, a bounded number of times, under one deadline.
+        let mut retries = 0;
+        loop {
+            let verdict =
+                coalesced_toolchain_preflight_until(worker, toolchain_name, deadline, |endpoint| {
+                    probe_worker_toolchain(
+                        endpoint,
+                        toolchain_name,
+                        self.ssh_pool.as_ref(),
+                        deadline,
+                    )
+                })
+                .await;
+            if verdict.as_deref() != Some(TOOLCHAIN_PREFLIGHT_SUPERSEDED)
+                || retries >= TOOLCHAIN_PREFLIGHT_SUPERSEDED_RETRIES
+            {
+                return verdict;
+            }
+            retries += 1;
+            info!(
+                toolchain = %toolchain_name,
+                retry = retries,
+                "toolchain preflight superseded by a capability refresh; probing again"
+            );
+        }
     }
 
     /// Priority strategy: respect worker priority first, then use cache/speed
@@ -4575,6 +4606,8 @@ fn toolchain_preflight_deadline() -> Option<tokio::time::Instant> {
     tokio::time::Instant::now().checked_add(budget)
 }
 
+/// Production selection retries a superseded probe around the `_until` form (local patch).
+#[cfg(test)]
 async fn coalesced_toolchain_preflight_with<F, Fut>(
     worker: &WorkerState,
     toolchain_name: &str,
@@ -4633,7 +4666,7 @@ where
                             probe,
                         ))
                         .await
-                        .unwrap_or_else(|| Some("toolchain_preflight_superseded".to_string()));
+                        .unwrap_or_else(|| Some(TOOLCHAIN_PREFLIGHT_SUPERSEDED.to_string()));
                 }
             }
         }
@@ -4749,7 +4782,7 @@ where
                         .unwrap_or_else(|| "cached_toolchain_unusable".to_string())
                 });
             }
-            return Some("toolchain_preflight_superseded".to_string());
+            return Some(TOOLCHAIN_PREFLIGHT_SUPERSEDED.to_string());
         }
         if let Some(reason) = &reason {
             warn!(
