@@ -3754,7 +3754,10 @@ async fn handle_select_worker_mode(
             return Ok(response);
         }
 
-        if request.job_mode && queued.queued_at_mono.elapsed() >= QUEUE_HOLD_AFTER {
+        // Every aged waiter may hold, not only `--job` requests: an ordinary
+        // queued Cargo compilation otherwise loses each opening to younger
+        // arrivals that fit first (local patch: aged Cargo waiters starved).
+        if queued.queued_at_mono.elapsed() >= QUEUE_HOLD_AFTER {
             let current = ctx.history.queue_hold_of(queued.id);
             match response.diagnostics.as_ref().and_then(|diagnostics| {
                 queue_hold_candidate(diagnostics, &queue_candidates, current.as_deref())
@@ -3802,7 +3805,8 @@ fn queue_wait_secs(job_mode: bool, client_secs: Option<u64>, daemon_secs: u64) -
         .filter(|secs| *secs > 0)
         .map_or(daemon_secs, |secs| secs.min(cap))
 }
-/// How long a job waits before it may hold CPU or disk capacity (bd-decdd).
+/// How long a queued request (`--job` or an ordinary compilation) waits before
+/// it may hold CPU or disk capacity (bd-decdd).
 const QUEUE_HOLD_AFTER: Duration = Duration::from_secs(120);
 
 struct QueueHoldRelease<'a> {
@@ -7033,9 +7037,20 @@ mod tests {
 
     #[tokio::test]
     async fn aged_single_slot_disk_waiter_drains_reservations_before_younger_jobs() {
+        aged_waiter_drains_reservations_before_younger_requests(true).await;
+    }
+
+    /// An ordinary queued Cargo compilation (not `--job`) holds the same way;
+    /// before, younger arrivals took every opening (local patch).
+    #[tokio::test]
+    async fn aged_cargo_waiter_drains_reservations_before_younger_requests() {
+        aged_waiter_drains_reservations_before_younger_requests(false).await;
+    }
+
+    async fn aged_waiter_drains_reservations_before_younger_requests(job_mode: bool) {
         let _guard = test_guard!();
         let (tmp, mut ctx, mut request, owner_id) = disk_contention_fixture().await;
-        request.job_mode = true;
+        request.job_mode = job_mode;
         let worker = ctx.pool.get(&WorkerId::new("disk-worker")).await.unwrap();
         let mut younger = request.clone();
         younger.project = "younger-small-job".into();
