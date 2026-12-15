@@ -194,7 +194,9 @@ async fn authorize(
         .ok_or("SSH transport worker was removed")?;
     let admission = admitted.cloned().unwrap_or_else(|| LeaseAdmission {
         endpoint: endpoint.clone(),
-        network: worker.network_revision_guard(),
+        // Local patch: a lease survives a missed probe below the circuit
+        // threshold (it ended every in-flight build); see lease_revision_guard.
+        network: worker.lease_revision_guard(),
     });
     if endpoint.generation != admission.endpoint.generation {
         return Err("SSH transport admission endpoint changed".into());
@@ -701,6 +703,58 @@ mod tests {
                 .is_ok()
         );
         worker.set_status(WorkerStatus::Drained).await;
+        assert!(
+            authorize(&ctx, &request, Some(&peer), Some(&admitted), false)
+                .await
+                .is_err()
+        );
+    }
+
+    /// Local patch: one SSH stall on a loaded worker ended every in-flight
+    /// build ("worker network admission was revoked"). A missed probe below the
+    /// circuit threshold now withdraws admission and background permission
+    /// only; the lease ends when the circuit opens.
+    #[tokio::test]
+    async fn ssh_transport_lease_survives_a_missed_probe_below_the_threshold_not_an_open_circuit() {
+        let (ctx, peer, request) = admitted_build().await;
+        let admitted = authorize(&ctx, &request, Some(&peer), None, true)
+            .await
+            .unwrap();
+        let worker = ctx.pool.get(&request.endpoint.worker_id).await.unwrap();
+        let background = worker.network_revision_guard();
+        let circuit = rch_common::CircuitBreakerConfig {
+            failure_threshold: 3,
+            ..Default::default()
+        };
+        let interval = Duration::from_secs(30);
+        for miss in 1..=2 {
+            let (_, down) = worker
+                .record_transport_result(false, interval, &circuit)
+                .await;
+            assert!(!down, "miss {miss}");
+            assert!(admitted.network.is_current(), "miss {miss}");
+            assert!(
+                authorize(&ctx, &request, Some(&peer), Some(&admitted), false)
+                    .await
+                    .is_ok(),
+                "miss {miss}"
+            );
+            // The running build may still open another lease on its admission.
+            assert!(
+                authorize(&ctx, &request, Some(&peer), None, true)
+                    .await
+                    .is_ok(),
+                "miss {miss}"
+            );
+        }
+        // Background work and new admission are withdrawn at the first miss.
+        assert!(!background.is_current());
+        assert!(worker.background_probe().await.is_none());
+        let (_, down) = worker
+            .record_transport_result(false, interval, &circuit)
+            .await;
+        assert!(down);
+        assert!(!admitted.network.is_current());
         assert!(
             authorize(&ctx, &request, Some(&peer), Some(&admitted), false)
                 .await

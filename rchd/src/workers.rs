@@ -443,6 +443,10 @@ struct EndpointTransport {
     probe: Arc<Mutex<()>>,
     recovery: Arc<Mutex<()>>,
     changes: watch::Sender<u64>,
+    /// Local patch: live build transport leases follow this revision, not
+    /// `changes`. A missed probe below the circuit threshold advances only
+    /// `changes`; reset or an opened circuit advances both.
+    lease_changes: watch::Sender<u64>,
     /// Shared by current inventory and historical owners of this endpoint.
     /// A transport loss invalidates every pre-outage disk observation.
     disk_capacity_generation: Arc<AtomicU64>,
@@ -455,6 +459,7 @@ impl EndpointTransport {
             probe: Arc::new(Mutex::new(())),
             recovery: Arc::new(Mutex::new(())),
             changes: watch::channel(0).0,
+            lease_changes: watch::channel(0).0,
             disk_capacity_generation: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -474,6 +479,14 @@ impl EndpointTransport {
     }
 
     fn revoke(&self) {
+        self.withdraw_evidence();
+        self.lease_changes
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    /// Invalidate every background permission and pre-outage observation, but
+    /// leave live build transport leases standing (local patch).
+    fn withdraw_evidence(&self) {
         self.disk_capacity_generation.fetch_add(1, Ordering::AcqRel);
         self.changes
             .send_modify(|revision| *revision = revision.wrapping_add(1));
@@ -572,7 +585,14 @@ impl EndpointTransport {
         if !connected {
             // All producers, including a current worker reintroduced during a
             // historical probe, lose their old network permission together.
-            self.revoke();
+            // Local patch: a miss below the circuit threshold leaves running
+            // builds' transport leases alone; one SSH stall on a loaded worker
+            // used to end every in-flight build. An opened circuit ends them.
+            if down {
+                self.revoke();
+            } else {
+                self.withdraw_evidence();
+            }
         }
         (was_down, down)
     }
@@ -992,6 +1012,9 @@ pub struct WorkerState {
     connection_ready: AtomicBool,
     ready_transport_revision: AtomicU64,
     network_changes: watch::Sender<u64>,
+    /// Local patch: what live build transport leases follow. Every revocation
+    /// advances it except a missed probe below the circuit threshold.
+    lease_changes: watch::Sender<u64>,
     network_transition: Mutex<()>,
     /// Both daemon SSH pools obey the same worker lifecycle. Keeping their
     /// registrations on the worker also covers disables outside the HTTP API.
@@ -1213,6 +1236,7 @@ impl WorkerState {
             connection_ready: AtomicBool::new(true),
             ready_transport_revision: AtomicU64::new(0),
             network_changes: watch::channel(0).0,
+            lease_changes: watch::channel(0).0,
             network_transition: Mutex::new(()),
             ssh_pools: RwLock::new(Vec::new()),
             used_slots: Arc::new(AtomicU32::new(0)),
@@ -1252,6 +1276,14 @@ impl WorkerState {
     }
 
     fn revoke_background_network(&self) {
+        self.withdraw_background_evidence();
+        self.lease_changes
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    /// Everything `revoke_background_network` does except ending live build
+    /// transport leases (local patch): for a missed probe below the threshold.
+    fn withdraw_background_evidence(&self) {
         // Reconnecting or re-enabling cannot renew a pre-outage capacity
         // sample, including a clone already handed to admission/history.
         self.disk_capacity_generation.fetch_add(1, Ordering::AcqRel);
@@ -1405,6 +1437,23 @@ impl WorkerState {
         let changes = self.network_changes.subscribe();
         let revision = *changes.borrow();
         let transport_changes = self.transport().changes.subscribe();
+        let transport_revision = *transport_changes.borrow();
+        BackgroundProbe {
+            changes,
+            revision,
+            transport: Some((transport_changes, transport_revision)),
+        }
+    }
+
+    /// The revocation a live build's SSH transport lease follows (local patch).
+    /// Like `network_revision_guard`, but a missed health probe below the
+    /// circuit threshold does not end it: that miss withdraws the worker from
+    /// new admission only. Disable, drain, retarget, retirement, transport
+    /// reset and an opened circuit still end it.
+    pub(crate) fn lease_revision_guard(&self) -> BackgroundProbe {
+        let changes = self.lease_changes.subscribe();
+        let revision = *changes.borrow();
+        let transport_changes = self.transport().lease_changes.subscribe();
         let transport_revision = *transport_changes.borrow();
         BackgroundProbe {
             changes,
@@ -1628,8 +1677,15 @@ impl WorkerState {
             }
         } else {
             self.connection_ready.store(false, Ordering::Release);
-            self.revoke_background_network();
-            self.set_pooled_connections_enabled(false).await;
+            if down {
+                self.revoke_background_network();
+                self.set_pooled_connections_enabled(false).await;
+            } else {
+                // Local patch: below the threshold, withdraw admission and
+                // background evidence only. Disabling the pools would drop the
+                // pooled master that running builds' transport leases hold.
+                self.withdraw_background_evidence();
+            }
         }
         (was_down, down)
     }
