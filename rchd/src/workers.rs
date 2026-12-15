@@ -3268,6 +3268,9 @@ pub struct WorkerPool {
     monitor_connections: bool,
     ssh_pools: Arc<RwLock<Vec<Arc<rch_common::SshPool>>>>,
     admin_disable_store: Option<Arc<Mutex<AdminDisableStore>>>,
+    /// Operator drains survive restart and worker re-creation (x7eqbv). Lock
+    /// order: admin disable store -> this store -> worker registry.
+    admin_drain_store: Option<Arc<Mutex<rch_common::bypass_record::AdminDrainStore>>>,
     /// Shared across pool clones, including those created before the recovery
     /// service starts. A reintroduced ID must inherit its durable quarantine.
     bypass_store:
@@ -3295,6 +3298,7 @@ impl WorkerPool {
             monitor_connections: false,
             ssh_pools: Arc::new(RwLock::new(Vec::new())),
             admin_disable_store: None,
+            admin_drain_store: None,
             bypass_store: Arc::new(std::sync::RwLock::new(None)),
             endpoint_transports: Arc::new(EndpointTransports::default()),
             recovery_transport_policy: RecoveryTransportPolicy::default(),
@@ -3390,6 +3394,14 @@ impl WorkerPool {
 
     pub fn with_admin_disable_store(mut self, store: Arc<Mutex<AdminDisableStore>>) -> Self {
         self.admin_disable_store = Some(store);
+        self
+    }
+
+    pub fn with_admin_drain_store(
+        mut self,
+        store: Arc<Mutex<rch_common::bypass_record::AdminDrainStore>>,
+    ) -> Self {
+        self.admin_drain_store = Some(store);
         self
     }
 
@@ -3604,6 +3616,17 @@ impl WorkerPool {
             .and_then(|store| store.effective_disable(id.as_str()))
         {
             state.disable(record.reason).await;
+        }
+        // Same for an operator drain (x7eqbv). drain() leaves a disable alone.
+        let drained = match &self.admin_drain_store {
+            Some(store) => Some(store.lock().await),
+            None => None,
+        };
+        if drained
+            .as_ref()
+            .is_some_and(|store| store.get(id.as_str()).is_some())
+        {
+            state.drain().await;
         }
         if self.monitor_connections {
             state.require_connection_probe();
@@ -4282,6 +4305,11 @@ async fn refresh_worker_capabilities_for_worker(
 
 /// Handle a worker drain request.
 pub async fn handle_worker_drain(ctx: &DaemonContext, worker_id: &WorkerId) -> WorkerStateResponse {
+    // Serialize durable intent first, matching add_worker (x7eqbv).
+    let mut durable = match &ctx.pool.admin_drain_store {
+        Some(store) => Some(store.lock().await),
+        None => None,
+    };
     // Keep the resolved incarnation registered through publication, just as
     // enable/disable do. Reload cannot replace it while this action waits on
     // an existing transition and then receive a drain of only its retired Arc.
@@ -4289,8 +4317,33 @@ pub async fn handle_worker_drain(ctx: &DaemonContext, worker_id: &WorkerId) -> W
     match workers.get(worker_id) {
         Some(worker) => {
             let active_slots = worker.used_slots();
+            // Persist before the live change. A failed save still drains this
+            // daemon (refusing new work is the safe side) but says so.
+            let persistence_error = durable.as_mut().and_then(|store| {
+                store
+                    .upsert(rch_common::bypass_record::AdminDrainRecord {
+                        worker_id: worker_id.to_string(),
+                        drained_unix_ms: u64::try_from(current_unix_ms()).unwrap_or(0),
+                    })
+                    .err()
+            });
             worker.drain().await;
             let new_status = worker.status().await;
+            if let Some(error) = persistence_error {
+                tracing::warn!(worker = %worker_id, %error, "drain applied but not persisted");
+                return WorkerStateResponse {
+                    status: "error".into(),
+                    worker_id: worker_id.to_string(),
+                    action: "drain".into(),
+                    new_status: Some(worker_status_label(new_status).into()),
+                    reason: None,
+                    message: Some(format!(
+                        "Worker drained in this daemon; durable state could not be saved, so a restart would reopen it: {error}"
+                    )),
+                    active_slots: Some(active_slots),
+                    expires_unix_ms: None,
+                };
+            }
             WorkerStateResponse {
                 status: "ok".to_string(),
                 worker_id: worker_id.to_string(),
@@ -4350,6 +4403,10 @@ pub async fn handle_worker_enable(
         Some(store) => Some(store.lock().await),
         None => None,
     };
+    let mut drained = match &ctx.pool.admin_drain_store {
+        Some(store) => Some(store.lock().await),
+        None => None,
+    };
     let workers = ctx.pool.workers.read().await;
     // Keep retirement and live enable ordered with fault publication. A
     // different build's new incident must win if it arrives after enable.
@@ -4399,6 +4456,24 @@ pub async fn handle_worker_enable(
                     expires_unix_ms: None,
                 };
             }
+            // And for a durable operator drain (x7eqbv).
+            if let Some(store) = &mut drained
+                && let Err(e) = store.remove(worker_id.as_str())
+            {
+                return WorkerStateResponse {
+                    status: "error".into(),
+                    worker_id: worker_id.to_string(),
+                    action: "enable".into(),
+                    new_status: Some(worker_status_label(old_status).into()),
+                    reason: None,
+                    message: Some(format!(
+                        "Worker remains {}: could not clear durable drain: {e}",
+                        worker_status_label(old_status)
+                    )),
+                    active_slots: Some(worker.used_slots()),
+                    expires_unix_ms: None,
+                };
+            }
             worker.enable().await;
             ctx.pool.notify_endpoint_change();
             WorkerStateResponse {
@@ -4426,7 +4501,10 @@ pub async fn handle_worker_enable(
             let known_disable = durable
                 .as_ref()
                 .is_some_and(|store| store.effective_disable(worker_id.as_str()).is_some());
-            if historical_slots.is_none() && !known_disable {
+            let known_drain = drained
+                .as_ref()
+                .is_some_and(|store| store.get(worker_id.as_str()).is_some());
+            if historical_slots.is_none() && !known_disable && !known_drain {
                 return response;
             }
             response.active_slots = Some(historical_slots.unwrap_or(0));
@@ -4445,6 +4523,14 @@ pub async fn handle_worker_enable(
             if let Err(error) = store.remove(worker_id.as_str()) {
                 response.message = Some(format!(
                     "Could not clear durable disable for historical worker: {error}"
+                ));
+                return response;
+            }
+            if let Some(store) = &mut drained
+                && let Err(error) = store.remove(worker_id.as_str())
+            {
+                response.message = Some(format!(
+                    "Could not clear durable drain for historical worker: {error}"
                 ));
                 return response;
             }
@@ -7994,6 +8080,78 @@ mod tests {
                 .is_disabled()
                 .await
         );
+    }
+
+    /// x7eqbv: 14 Dec a drained worker took a CI job after the drain was lost.
+    /// Drains lived only in memory; a restart or re-created worker reopened it.
+    #[tokio::test]
+    async fn operator_drain_persists_through_inventory_removal_and_restart_until_enable() {
+        use rch_common::bypass_record::AdminDrainStore;
+        async fn draining(pool: &WorkerPool, id: &WorkerId) -> bool {
+            matches!(
+                pool.get(id).await.unwrap().status().await,
+                WorkerStatus::Draining | WorkerStatus::Drained
+            )
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("admin_drains.json");
+        let config = recovered_worker_config("drained", 4);
+        let id = config.id.clone();
+        let pool = WorkerPool::new()
+            .with_connection_monitoring()
+            .with_admin_drain_store(Arc::new(Mutex::new(
+                AdminDrainStore::try_load(&path).unwrap(),
+            )));
+        pool.add_worker(config.clone()).await;
+        assert!(!draining(&pool, &id).await);
+        let context = crate::test_daemon_context(pool.clone());
+        assert_eq!(handle_worker_drain(&context, &id).await.status, "ok");
+        assert!(draining(&pool, &id).await);
+
+        // Inventory removal and re-addition keeps the drain.
+        assert!(pool.remove_worker(&id).await);
+        pool.add_worker(config.clone()).await;
+        assert!(draining(&pool, &id).await);
+
+        // So does a daemon restart (a new pool loading the same document).
+        let restart = || {
+            WorkerPool::new()
+                .with_connection_monitoring()
+                .with_admin_drain_store(Arc::new(Mutex::new(
+                    AdminDrainStore::try_load(&path).unwrap(),
+                )))
+        };
+        let restarted = restart();
+        restarted.add_worker(config.clone()).await;
+        assert!(draining(&restarted, &id).await);
+
+        // A drained worker that is also disabled stays disabled on restart.
+        let mut disabled = AdminDisableStore::with_path(directory.path().join("admin.json"));
+        disabled
+            .upsert(rch_common::bypass_record::AdminDisableRecord {
+                worker_id: "drained".into(),
+                reason: Some("operator".into()),
+                disabled_unix_ms: 123,
+                expires_unix_ms: None,
+            })
+            .unwrap();
+        let both = restart().with_admin_disable_store(Arc::new(Mutex::new(disabled)));
+        both.add_worker(config.clone()).await;
+        assert!(both.get(&id).await.unwrap().is_disabled().await);
+
+        // Only an operator enable clears it, durably.
+        let context = crate::test_daemon_context(restarted.clone());
+        assert_eq!(handle_worker_enable(&context, &id).await.status, "ok");
+        assert!(!draining(&restarted, &id).await);
+        assert!(
+            AdminDrainStore::try_load(&path)
+                .unwrap()
+                .get("drained")
+                .is_none()
+        );
+        let again = restart();
+        again.add_worker(config).await;
+        assert!(!draining(&again, &id).await);
     }
 
     #[tokio::test]

@@ -67,7 +67,8 @@ use disk_pressure::{DiskPressureMonitor, DiskPressurePolicyConfig};
 use events::EventBus;
 use history::BuildHistory;
 use rch_common::bypass_record::{
-    AdminDisableStore, BypassRecordStore, default_admin_disable_path, default_bypass_record_path,
+    AdminDisableStore, AdminDrainStore, BypassRecordStore, default_admin_disable_path,
+    default_admin_drain_path, default_bypass_record_path,
 };
 use rch_telemetry::storage::TelemetryStorage;
 use selection::WorkerSelector;
@@ -1316,9 +1317,14 @@ async fn async_main() -> Result<()> {
     let admin_disable_store = Arc::new(Mutex::new(AdminDisableStore::try_load(
         default_admin_disable_path(),
     )?));
+    // Operator drains are administrative intent too (x7eqbv): same rule.
+    let admin_drain_store = Arc::new(Mutex::new(AdminDrainStore::try_load(
+        default_admin_drain_path(),
+    )?));
     let worker_pool = workers::WorkerPool::with_selection_config(&rch_config.selection)
         .with_connection_monitoring()
-        .with_admin_disable_store(admin_disable_store.clone());
+        .with_admin_disable_store(admin_disable_store.clone())
+        .with_admin_drain_store(admin_drain_store);
     let worker_pool = if rch_common::mock::is_mock_enabled() {
         worker_pool
     } else {

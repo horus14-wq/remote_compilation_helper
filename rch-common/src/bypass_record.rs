@@ -1177,31 +1177,179 @@ impl AdminDisableStore {
     /// enable must retain the record so a repeated request cannot skip I/O and
     /// accidentally authorize the worker after an earlier failed write.
     fn persist(&self, records: &BTreeMap<String, AdminDisableRecord>) -> std::io::Result<()> {
-        let parent = self
-            .path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
         let doc = AdminDisableFile {
             schema_version: ADMIN_DISABLE_SCHEMA_VERSION,
             records: records.values().cloned().collect(),
         };
         let body = serde_json::to_vec_pretty(&doc)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        persist_admin_document(&self.path, &body)
+    }
+}
 
-        // Open the directory before changing the durable document, so a
-        // permission error here cannot occur after the rename.
-        #[cfg(unix)]
-        let directory = fs::File::open(parent)?;
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        temporary.write_all(&body)?;
-        temporary.flush()?;
-        temporary.as_file().sync_all()?;
-        temporary.persist(&self.path).map_err(|error| error.error)?;
-        #[cfg(unix)]
-        directory.sync_all()?;
+/// Atomically replace an administrative state document and sync its directory.
+fn persist_admin_document(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    // Open the directory before changing the durable document, so a
+    // permission error here cannot occur after the rename.
+    #[cfg(unix)]
+    let directory = fs::File::open(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(body)?;
+    temporary.flush()?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    #[cfg(unix)]
+    directory.sync_all()?;
+    Ok(())
+}
+
+/// A durable record of an operator's `rch workers drain`.
+///
+/// A drain used to live only in the worker's in-memory lifecycle, so a daemon
+/// restart or a worker re-created from inventory silently reopened admission
+/// (observed 2026-12-14: a CI job was dispatched to a worker an operator had
+/// drained minutes earlier). Unlike a disable, a drain lets running builds
+/// finish and keeps background network work; it only refuses new builds until
+/// an operator enables the worker again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdminDrainRecord {
+    /// Worker id (the store's key).
+    pub worker_id: String,
+    /// Unix epoch milliseconds when the drain was recorded.
+    pub drained_unix_ms: u64,
+}
+
+/// On-disk document for [`AdminDrainStore`].
+#[derive(Debug, Serialize, Deserialize)]
+struct AdminDrainFile {
+    schema_version: u32,
+    records: Vec<AdminDrainRecord>,
+}
+
+const ADMIN_DRAIN_SCHEMA_VERSION: u32 = 1;
+
+/// Resolve the default store path: `${RCH_STATE_HOME}/admin_drains.json`,
+/// beside [`default_admin_disable_path`]'s `admin_disables.json`.
+#[must_use]
+pub fn default_admin_drain_path() -> PathBuf {
+    default_bypass_record_path().with_file_name("admin_drains.json")
+}
+
+/// Current operator drains keyed by worker id, persisted atomically. Reads
+/// follow the same rules as [`AdminDisableStore`]: only a genuinely absent
+/// document is empty; a symlink, non-regular or corrupt document is an error.
+#[derive(Debug)]
+pub struct AdminDrainStore {
+    path: PathBuf,
+    records: BTreeMap<String, AdminDrainRecord>,
+}
+
+impl AdminDrainStore {
+    /// An empty store bound to `path` (nothing read from disk).
+    #[must_use]
+    pub fn with_path(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            records: BTreeMap::new(),
+        }
+    }
+
+    /// Load the persisted drains. A missing document is an empty store.
+    pub fn try_load(path: impl Into<PathBuf>) -> std::io::Result<Self> {
+        let path = path.into();
+        let Some(bytes) = read_admin_disable_document(&path)? else {
+            return Ok(Self::with_path(path));
+        };
+        let file: AdminDrainFile = serde_json::from_slice(&bytes).map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "invalid administrative drain state {}: {error}",
+                    path.display()
+                ),
+            )
+        })?;
+        if file.schema_version != ADMIN_DRAIN_SCHEMA_VERSION {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "unsupported administrative drain schema {} in {} (expected {})",
+                    file.schema_version,
+                    path.display(),
+                    ADMIN_DRAIN_SCHEMA_VERSION,
+                ),
+            ));
+        }
+        let mut records = BTreeMap::new();
+        for record in file.records {
+            if record.worker_id.trim().is_empty()
+                || records.insert(record.worker_id.clone(), record).is_some()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "empty or duplicate worker id in administrative drain state {}",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        Ok(Self { path, records })
+    }
+
+    /// The store file path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The persisted drain for a worker, if any.
+    #[must_use]
+    pub fn get(&self, worker_id: &str) -> Option<&AdminDrainRecord> {
+        self.records.get(worker_id)
+    }
+
+    /// Record a drain and persist the store. Memory changes only after the save.
+    pub fn upsert(&mut self, record: AdminDrainRecord) -> std::io::Result<()> {
+        if record.worker_id.trim().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "administrative drain worker id cannot be empty",
+            ));
+        }
+        let mut proposed = self.records.clone();
+        proposed.insert(record.worker_id.clone(), record);
+        self.persist(&proposed)?;
+        self.records = proposed;
         Ok(())
+    }
+
+    /// Remove a worker's drain (operator enable) and persist. Returns the
+    /// removed record, if any. A failed save keeps the record.
+    pub fn remove(&mut self, worker_id: &str) -> std::io::Result<Option<AdminDrainRecord>> {
+        let Some(removed) = self.records.get(worker_id).cloned() else {
+            return Ok(None);
+        };
+        let mut proposed = self.records.clone();
+        proposed.remove(worker_id);
+        self.persist(&proposed)?;
+        self.records = proposed;
+        Ok(Some(removed))
+    }
+
+    fn persist(&self, records: &BTreeMap<String, AdminDrainRecord>) -> std::io::Result<()> {
+        let doc = AdminDrainFile {
+            schema_version: ADMIN_DRAIN_SCHEMA_VERSION,
+            records: records.values().cloned().collect(),
+        };
+        let body = serde_json::to_vec_pretty(&doc)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        persist_admin_document(&self.path, &body)
     }
 }
 
