@@ -762,6 +762,46 @@ mod tests {
         );
     }
 
+    /// Local patch (vozkai): `rch workers enable` on a worker that is only
+    /// degraded ended every running build's lease, rchd then could not confirm
+    /// the orphaned remote processes stopped and quarantined the whole worker
+    /// (RCH-I004). It now withdraws background permission and pre-outage
+    /// observations but leaves the leases standing.
+    #[tokio::test]
+    async fn ssh_transport_lease_survives_enable_of_a_degraded_worker() {
+        let (ctx, peer, request) = admitted_build().await;
+        let admitted = authorize(&ctx, &request, Some(&peer), None, true)
+            .await
+            .unwrap();
+        let worker = ctx.pool.get(&request.endpoint.worker_id).await.unwrap();
+        worker.set_status(WorkerStatus::Degraded).await;
+        assert!(admitted.network.is_current(), "degrading keeps the lease");
+        let background = worker.network_revision_guard();
+        worker.enable().await;
+        assert!(admitted.network.is_current(), "enable ended the lease");
+        assert!(
+            authorize(&ctx, &request, Some(&peer), Some(&admitted), false)
+                .await
+                .is_ok()
+        );
+        // Background work and pre-outage observations are still withdrawn.
+        assert!(!background.is_current());
+    }
+
+    /// The control: enabling a worker an operator had disabled still ends the
+    /// leases it held, as before.
+    #[tokio::test]
+    async fn ssh_transport_lease_ends_on_enable_of_a_disabled_worker() {
+        let (ctx, peer, request) = admitted_build().await;
+        let admitted = authorize(&ctx, &request, Some(&peer), None, true)
+            .await
+            .unwrap();
+        let worker = ctx.pool.get(&request.endpoint.worker_id).await.unwrap();
+        worker.set_status(WorkerStatus::Disabled).await;
+        worker.enable().await;
+        assert!(!admitted.network.is_current());
+    }
+
     #[tokio::test]
     async fn ssh_transport_lease_unknown_runtime_endpoint_never_borrows_current_inventory() {
         let (ctx, peer, mut request) = admitted_build().await;

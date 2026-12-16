@@ -498,6 +498,15 @@ impl EndpointTransport {
         self.revoke();
     }
 
+    /// Local patch (vozkai): `reset` for a worker that was only degraded. The
+    /// failure counters and every background permission and pre-outage
+    /// observation go, but the live build transport leases stand.
+    async fn reset_keeping_leases(&self) {
+        let mut state = self.state.lock().await;
+        *state = WorkerTransportState::default();
+        self.withdraw_evidence();
+    }
+
     async fn record_result(
         &self,
         connected: bool,
@@ -2944,6 +2953,18 @@ impl WorkerState {
         // Operator re-enable clears administrative disable and quarantine. It
         // does not reintroduce missing inventory: those owners remain draining
         // until their builds finish or configuration explicitly restores them.
+        // Local patch (vozkai): an enable of a worker that is in service and
+        // only degraded must not end the live builds' SSH transport leases.
+        // rchd could not then confirm the orphaned remote processes stopped
+        // and put the whole worker in temporary bypass for minutes.
+        let keep_leases = !removed && {
+            let current = self.lifecycle.read().await;
+            current.admin == AdminIntent::Active
+                && matches!(
+                    current.eligibility,
+                    EligibilityState::Healthy | EligibilityState::Degraded
+                )
+        };
         let mut lifecycle = WorkerLifecycle::new();
         if removed {
             lifecycle.set_admin(if self.used_slots() == 0 {
@@ -2953,10 +2974,18 @@ impl WorkerState {
             });
         }
         *self.lifecycle.write().await = lifecycle;
-        self.revoke_background_network();
+        if keep_leases {
+            self.withdraw_background_evidence();
+        } else {
+            self.revoke_background_network();
+        }
         let ready = self.connection_is_ready();
         let transport = self.transport();
-        transport.reset().await;
+        if keep_leases {
+            transport.reset_keeping_leases().await;
+        } else {
+            transport.reset().await;
+        }
         self.connection_ready.store(ready, Ordering::Release);
         self.ready_transport_revision
             .store(transport.revision(), Ordering::Release);
