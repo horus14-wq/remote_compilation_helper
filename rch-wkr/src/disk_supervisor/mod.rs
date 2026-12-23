@@ -123,7 +123,12 @@ mod unix {
     const MAX_RECEIPT_BYTES: usize = 8192;
     const POLL: Duration = Duration::from_millis(250);
     const TASK_POLL: Duration = Duration::from_millis(25);
-    const SCAN_INTERVAL: Duration = Duration::from_secs(2);
+    // Local patch (ported from the Python monitor's local patch 3 of
+    // 5 Nov 2026): was 2 s. Each output scan walks the whole
+    // target tree; on a shared 18-core worker five supervisors kept up to a
+    // core each busy in the kernel. Free-space sampling (POLL) is unchanged and
+    // still bounds the filesystem floor every 0.25 s.
+    const SCAN_INTERVAL: Duration = Duration::from_secs(10);
 
     #[derive(Clone)]
     struct Invocation {
@@ -163,16 +168,26 @@ mod unix {
                 .map_err(|error| Failure::unavailable(error.to_string()))?
                 .scale;
             rch_common::timing::install(scale);
+            Ok(Self::for_scale(scale))
+        }
+
+        fn for_scale(scale: rch_common::timing::TimingScale) -> Self {
             let duration = |seconds| scale.duration(Duration::from_secs(seconds));
-            Ok(Self {
-                free: duration(1),
+            Self {
+                // Local patch (ported from the Python monitor's local patch 4,
+                // 5 Nov 2026): was 1 s. Under CPU starvation the sample thread
+                // (spawn, binding checks, fstatvfs) misses 1 s x scale and RCH
+                // kills a healthy build with E330 `free-space telemetry
+                // deadline`. Samples are still requested every POLL; only the
+                // deadline that declares the monitor unavailable is longer.
+                free: duration(5),
                 scan: duration(30),
                 heartbeat: duration(3),
                 reservation_lock: duration(2),
                 admission: duration(5),
                 finalization: duration(2),
                 bootstrap: duration(40),
-            })
+            }
         }
     }
 
@@ -1242,6 +1257,20 @@ mod unix {
                 Invocation::parse(&arguments(cpu)).unwrap().cpu_slots,
                 Some(u32::MAX)
             );
+        }
+
+        // Local patch guard: the 5 s free-space deadline and the 10 s scan
+        // interval were lost once when the Python monitor was replaced; this
+        // fails on the upstream values (1 s, 2 s) if a rebase drops them again.
+        #[test]
+        fn free_space_deadline_and_scan_interval_tolerate_a_starved_worker() {
+            for (scale, free) in [(1.0, 5), (4.0, 20), (10.0, 50)] {
+                let scale = rch_common::timing::TimingScale::try_from(scale).unwrap();
+                assert_eq!(Timing::for_scale(scale).free, Duration::from_secs(free));
+            }
+            assert_eq!(SCAN_INTERVAL, Duration::from_secs(10));
+            let timing = Timing::for_scale(rch_common::timing::TimingScale::default());
+            assert!(timing.free > POLL * 4 && timing.free < timing.scan);
         }
 
         #[test]
