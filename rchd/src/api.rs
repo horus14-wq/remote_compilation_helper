@@ -3202,7 +3202,12 @@ async fn handle_select_worker_mode(
             // bd-decdd: a worker held for an older starving waiter is busy for
             // this request. Steer off it only when selection actually picks it,
             // so a request the worker would refuse anyway keeps its own reason.
-            let held_worker = ctx.history.queue_hold_against(waiter);
+            // A high-priority request is not held off by a lower hold (local
+            // patch: CI first claim).
+            let held_worker = ctx.history.queue_hold_against_ranked(
+                waiter,
+                matches!(request.command_priority, CommandPriority::High),
+            );
             let mut steered_off_hold = false;
 
             loop {
@@ -3757,16 +3762,21 @@ async fn handle_select_worker_mode(
         // Every aged waiter may hold, not only `--job` requests: an ordinary
         // queued Cargo compilation otherwise loses each opening to younger
         // arrivals that fit first (local patch: aged Cargo waiters starved).
-        if queued.queued_at_mono.elapsed() >= QUEUE_HOLD_AFTER {
+        // A high-priority waiter (CI) holds at once and outranks every other
+        // hold, so agents' smaller requests stop taking each opening it needs
+        // (local patch: CI first claim).
+        let high = matches!(request.command_priority, CommandPriority::High);
+        if high || queued.queued_at_mono.elapsed() >= QUEUE_HOLD_AFTER {
             let current = ctx.history.queue_hold_of(queued.id);
             match response.diagnostics.as_ref().and_then(|diagnostics| {
                 queue_hold_candidate(diagnostics, &queue_candidates, current.as_deref())
             }) {
                 Some(worker_id) => {
-                    if ctx.history.claim_queue_hold(
+                    if ctx.history.claim_queue_hold_ranked(
                         queued.id,
                         queued.queued_at_mono,
                         worker_id.clone(),
+                        high,
                     ) {
                         info!(
                             queue_id = queued.id,

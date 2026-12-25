@@ -484,6 +484,15 @@ struct QueueHold {
     /// The holder's `queued_at_mono`; with `queue_id`, the age order.
     since: Instant,
     refreshed: Instant,
+    /// Whether the holder asked at `CommandPriority::High` (local patch: CI
+    /// first claim). A high hold outranks any other, whatever its age.
+    high: bool,
+}
+
+/// Hold order: high-priority waiters first, then oldest first (local patch: CI
+/// first claim). A smaller key outranks a larger one.
+fn hold_rank(high: bool, since: Instant, queue_id: u64) -> (bool, Instant, u64) {
+    (!high, since, queue_id)
 }
 
 /// A hold not refreshed for this long is ignored (its waiter polls every second).
@@ -2407,6 +2416,25 @@ impl BuildHistory {
     /// (no waiter) or a waiter younger than the holder. `None` for the holder
     /// itself, for older waiters, and when no hold is live.
     pub fn queue_hold_against(&self, waiter: Option<&QueuedWaiterClaim>) -> Option<String> {
+        self.queue_hold_against_ranked(waiter, false)
+    }
+
+    /// [`Self::queue_hold_against`] for a caller of the given priority (local
+    /// patch: CI first claim). A high-priority caller, fresh or queued, is
+    /// never held off by a hold that is not high; between two high-priority
+    /// waiters, or two that are not, the older one wins as before.
+    pub fn queue_hold_against_ranked(
+        &self,
+        waiter: Option<&QueuedWaiterClaim>,
+        high: bool,
+    ) -> Option<String> {
+        if high {
+            let hold = self.live_queue_hold();
+            let hold = hold.as_ref()?;
+            if !hold.high {
+                return None;
+            }
+        }
         let caller = waiter.map(|claim| {
             let since = self
                 .queued
@@ -2421,7 +2449,10 @@ impl BuildHistory {
         let hold = hold.as_ref()?;
         match caller {
             Some((queue_id, _)) if queue_id == hold.queue_id => None,
-            Some((queue_id, Some(since))) if (since, queue_id) < (hold.since, hold.queue_id) => {
+            Some((queue_id, Some(since)))
+                if hold_rank(high, since, queue_id)
+                    < hold_rank(hold.high, hold.since, hold.queue_id) =>
+            {
                 None
             }
             _ => Some(hold.worker_id.clone()),
@@ -2440,21 +2471,37 @@ impl BuildHistory {
     /// owned by an older waiter is never displaced; a younger one is. Returns
     /// whether the hold changed hands or workers (a refresh returns false).
     pub fn claim_queue_hold(&self, queue_id: u64, since: Instant, worker_id: String) -> bool {
+        self.claim_queue_hold_ranked(queue_id, since, worker_id, false)
+    }
+
+    /// [`Self::claim_queue_hold`] for a waiter of the given priority (local
+    /// patch: CI first claim): a high-priority waiter displaces a hold that is
+    /// not high, whatever its age, and is displaced only by an older
+    /// high-priority waiter.
+    pub fn claim_queue_hold_ranked(
+        &self,
+        queue_id: u64,
+        since: Instant,
+        worker_id: String,
+        high: bool,
+    ) -> bool {
         let mut hold = self.live_queue_hold();
         if let Some(current) = hold.as_ref()
             && current.queue_id != queue_id
-            && (current.since, current.queue_id) < (since, queue_id)
+            && hold_rank(current.high, current.since, current.queue_id)
+                < hold_rank(high, since, queue_id)
         {
             return false;
         }
-        let changed = hold
-            .as_ref()
-            .is_none_or(|h| h.queue_id != queue_id || h.worker_id != worker_id);
+        let changed = hold.as_ref().is_none_or(|h| {
+            h.queue_id != queue_id || h.worker_id != worker_id || h.high != high
+        });
         *hold = Some(QueueHold {
             queue_id,
             worker_id,
             since,
             refreshed: Instant::now(),
+            high,
         });
         changed
     }
@@ -7369,6 +7416,50 @@ mod tests {
                 },
             )
             .unwrap()
+    }
+
+    #[test]
+    fn a_high_priority_waiter_outranks_older_holds_and_is_not_held_off() {
+        // Local patch, CI first claim: CI's three-slot steps queued behind
+        // agents' two-slot tests and never got an opening.
+        let history = BuildHistory::new(10);
+        let (old, old_claim) = queue_resume_enqueue(&history, Some("agent"));
+        let (ci, ci_claim) = queue_resume_enqueue(&history, Some("ci"));
+        let (late, late_claim) = queue_resume_enqueue(&history, Some("ci-late"));
+        assert!(old.id < ci.id && ci.id < late.id);
+
+        // An older ordinary waiter holds; a younger high one takes it over.
+        assert!(history.claim_queue_hold(old.id, old.queued_at_mono, "w1".into()));
+        assert_eq!(history.queue_hold_against_ranked(Some(&ci_claim), true), None);
+        assert_eq!(history.queue_hold_against_ranked(None, true), None);
+        assert!(history.claim_queue_hold_ranked(ci.id, ci.queued_at_mono, "w1".into(), true));
+        assert_eq!(history.queue_hold_of(ci.id).as_deref(), Some("w1"));
+
+        // The ordinary waiter, though older, cannot take it back and is held off.
+        assert!(!history.claim_queue_hold(old.id, old.queued_at_mono, "w1".into()));
+        assert_eq!(
+            history.queue_hold_against(Some(&old_claim)).as_deref(),
+            Some("w1")
+        );
+        assert_eq!(history.queue_hold_against(None).as_deref(), Some("w1"));
+
+        // Between two high waiters the older still wins.
+        assert!(!history.claim_queue_hold_ranked(
+            late.id,
+            late.queued_at_mono,
+            "w1".into(),
+            true
+        ));
+        assert_eq!(
+            history.queue_hold_against_ranked(Some(&late_claim), true).as_deref(),
+            Some("w1")
+        );
+        assert_eq!(history.queue_hold_against_ranked(Some(&ci_claim), true), None);
+
+        // A refresh is not a change; the holder's release frees it for the rest.
+        assert!(!history.claim_queue_hold_ranked(ci.id, ci.queued_at_mono, "w1".into(), true));
+        history.release_queue_hold(ci.id);
+        assert!(history.claim_queue_hold(old.id, old.queued_at_mono, "w1".into()));
     }
 
     #[test]
