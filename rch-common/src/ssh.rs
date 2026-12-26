@@ -48,6 +48,11 @@ const HEALTH_CHECK_COMMAND: &str = "echo ok";
 /// caller for the client's multi-minute command timeout.
 const POOL_LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Connections one pooled command may use when the shared one closes between
+/// its liveness probe and the command (local patch). A connection closes there
+/// when another user's command on it was cancelled.
+const POOL_COMMAND_ATTEMPTS: u32 = 3;
+
 /// Reaping a killed local SSH process must not wedge disconnect/reload either.
 const SSH_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 const SSH_READY_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -146,6 +151,16 @@ struct SshConnectError(#[from] anyhow::Error);
 /// be misclassified as an established worker failing to execute a command.
 pub fn is_connection_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<SshConnectError>())
+}
+
+/// The connection could not take a command, and nothing was started for it
+/// (local patch): the command may be given to another connection.
+#[derive(Debug, thiserror::Error)]
+enum SshNotStarted {
+    #[error("SSH connection is closing or disconnected")]
+    Closing,
+    #[error("Not connected to worker")]
+    NotConnected,
 }
 
 #[derive(Clone)]
@@ -905,7 +920,9 @@ impl OwnedSshProcess {
             }
             admitted
         });
-        anyhow::ensure!(admitted, "SSH connection is closing or disconnected");
+        if !admitted {
+            return Err(SshNotStarted::Closing.into());
+        }
         Ok(SshProcessUse {
             state: self.state.clone(),
             completed: false,
@@ -1695,7 +1712,7 @@ impl SshClient {
             };
         }
 
-        let session = self.session.as_ref().context("Not connected to worker")?;
+        let session = self.session.as_ref().ok_or(SshNotStarted::NotConnected)?;
         let activity = session.process.begin_use()?;
 
         let start = std::time::Instant::now();
@@ -3093,16 +3110,36 @@ impl SshPool {
                     anyhow::bail!("SSH worker {} is disabled or its pool admission was revoked", config.id)
                 }
                 result = async {
-                    let client = self
-                        .get_or_connect_probing_within(config, probe_timeout, deadline)
-                        .await?;
-                    // Keep the original admission guard through this queued
-                    // read, and refuse a late ready lock before command spawn.
-                    let guard = client.read().await;
-                    ensure_ssh_deadline(deadline)?;
-                    guard
-                        .execute_with_timeout_before(command, command_timeout, deadline)
-                        .await
+                    let mut attempt = 1;
+                    loop {
+                        let client = self
+                            .get_or_connect_probing_within(config, probe_timeout, deadline)
+                            .await?;
+                        // Keep the original admission guard through this queued
+                        // read, and refuse a late ready lock before command spawn.
+                        let guard = client.read().await;
+                        ensure_ssh_deadline(deadline)?;
+                        let result = guard
+                            .execute_with_timeout_before(command, command_timeout, deadline)
+                            .await;
+                        // Local patch: another user's cancelled command retires
+                        // the shared connection, also while this caller's probe
+                        // runs on it. That says nothing about the worker and
+                        // nothing was started here: take a fresh connection.
+                        match result {
+                            Err(error)
+                                if attempt < POOL_COMMAND_ATTEMPTS
+                                    && error.is::<SshNotStarted>() =>
+                            {
+                                attempt += 1;
+                                debug!(
+                                    "Connection to {} closed before a command started ({error}); attempt {attempt}",
+                                    config.id
+                                );
+                            }
+                            result => break result,
+                        }
+                    }
                 } => result,
             };
             anyhow::ensure!(
@@ -7296,6 +7333,158 @@ exit 37
             .await
             .unwrap();
         assert!(!status.success());
+    }
+
+    /// An `ssh` which runs remote commands on this machine. Every command waits
+    /// while the file `hold` exists in `root`.
+    fn write_local_ssh(root: &Path) -> PathBuf {
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+root={root}
+operation=run
+socket=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -G) operation=config; shift ;;
+        -M) operation=master; shift ;;
+        -O) operation=$2; shift 2 ;;
+        -S) socket=$2; shift 2 ;;
+        -E|-F|-i|-o|-p) shift 2 ;;
+        --) shift; break ;;
+        *) shift ;;
+    esac
+done
+case "$operation" in
+    config) printf 'hostname none\nforkafterauthentication no\n'; exit 0 ;;
+    check) exit 0 ;;
+    master)
+        printf 'master\n' >> "$root/masters"
+        : > "$socket"
+        exec sleep 30 ;;
+esac
+printf 'command\n' >> "$root/commands"
+while [ -f "$root/hold" ]; do sleep 0.02; done
+exec sh -c "$*"
+"#,
+            root = shell_escape_value(&root.to_string_lossy())
+                .expect("fixture path must be shell-escapable"),
+        );
+        let program = bin.join("ssh");
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        bin
+    }
+
+    #[tokio::test]
+    async fn pooled_command_runs_although_another_cancellation_closed_its_connection() {
+        let root = short_control_test_root();
+        let bin = write_local_ssh(root.path());
+        // The pool starts `ssh` from PATH and keeps its sockets under HOME.
+        // Only the disposable test process below receives this environment.
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "ssh::ssh_connection_tests::pooled_command_on_a_closing_connection_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", root.path())
+            .env("RCH_TEST_LOCAL_SSH_ROOT", root.path());
+        let output = capture_control_output(
+            &mut command,
+            None,
+            64 * 1024,
+            64 * 1024,
+            Instant::now() + Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("closing-connection-verified"),
+            "the exact child test must run, not an empty filtered suite"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "invoked with a local ssh stand-in by the parent regression"]
+    async fn pooled_command_on_a_closing_connection_child() {
+        let root = PathBuf::from(std::env::var_os("RCH_TEST_LOCAL_SSH_ROOT").unwrap());
+        let count = |name: &str| {
+            std::fs::read_to_string(root.join(name))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let wait_until = async |reached: &dyn Fn() -> bool| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !reached() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the stand-in must get there");
+        };
+        let config = WorkerConfig {
+            host: "stand-in.invalid".to_owned(),
+            identity_file: "/nonexistent/rch/test-key".to_owned(),
+            ..WorkerConfig::default()
+        };
+        let pool = Arc::new(SshPool::new(SshOptions {
+            control_master: true,
+            ..SshOptions::default()
+        }));
+        let run = |command: &'static str| {
+            let pool = pool.clone();
+            let config = config.clone();
+            tokio::spawn(async move {
+                pool.run_with_timeout_until(
+                    &config,
+                    command,
+                    Duration::from_secs(10),
+                    Instant::now() + Duration::from_secs(10),
+                )
+                .await
+            })
+        };
+
+        let cancelled = run("touch \"$RCH_TEST_LOCAL_SSH_ROOT/started\"; exec sleep 5");
+        wait_until(&|| root.join("started").exists()).await;
+        assert_eq!(count("masters"), 1);
+
+        // The second caller finds this connection live, and its own liveness
+        // probe is still on the way when the first caller is cancelled.
+        std::fs::write(root.join("hold"), "").unwrap();
+        let earlier = count("commands");
+        let waiting = run("echo ran >> \"$RCH_TEST_LOCAL_SSH_ROOT/ran\"; echo second");
+        wait_until(&|| count("commands") > earlier).await;
+        cancelled.abort();
+        assert!(cancelled.await.unwrap_err().is_cancelled());
+        std::fs::remove_file(root.join("hold")).unwrap();
+
+        let result = waiting
+            .await
+            .unwrap()
+            .expect("nothing was wrong with the worker");
+        assert_eq!(result.stdout.trim(), "second");
+        assert_eq!(count("ran"), 1, "a command never runs twice");
+        assert_eq!(
+            count("masters"),
+            2,
+            "the closing connection is not used again"
+        );
+        pool.shutdown().await.unwrap();
+        println!("closing-connection-verified");
     }
 
     #[tokio::test]
