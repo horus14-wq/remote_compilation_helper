@@ -88,6 +88,43 @@ pub mod journal {
         )?))
     }
 
+    fn open_settled_archive(directory: BorrowedFd<'_>) -> Result<File> {
+        match rustix::fs::mkdirat(directory, c"settled", Mode::from_raw_mode(0o700)) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let archive = File::from(rustix::fs::openat(
+            directory,
+            c"settled",
+            OFlags::RDONLY
+                | OFlags::DIRECTORY
+                | OFlags::CLOEXEC
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?);
+        let metadata = archive.metadata()?;
+        ensure!(
+            metadata.is_dir()
+                && metadata.uid() == rustix::process::geteuid().as_raw()
+                && metadata.mode() & 0o077 == 0,
+            "unsafe settled journal archive directory"
+        );
+        Ok(archive)
+    }
+
+    fn ensure_archive_name_absent(
+        archive: BorrowedFd<'_>,
+        name: &CStr,
+        description: &str,
+    ) -> Result<()> {
+        match rustix::fs::statat(archive, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => anyhow::bail!("{description} archive name already exists"),
+            Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn verify_directory(directory: &File, parent: &Path) -> Result<()> {
         let held = directory.metadata()?;
         let named = std::fs::symlink_metadata(parent)?;
@@ -725,16 +762,7 @@ pub mod journal {
             Ok(true)
         }
 
-        /// The caller supplies its history-retention policy. This operation
-        /// only removes the exact unchanged journal inspected under this gate;
-        /// it never removes staging, sidecars, source trees or the gate itself.
-        /// An ordinary unlink failure is best effort (`false`), while changed
-        /// evidence or an unsafe namespace is an error and must be retained.
-        pub fn remove_journal_if_unchanged(
-            &self,
-            snapshot: &File,
-            expected: &[u8],
-        ) -> Result<bool> {
+        fn ensure_journal_unchanged(&self, snapshot: &File, expected: &[u8]) -> Result<()> {
             self.verify()?;
             let (named_file, bytes) = read_regular_at(self.directory.as_fd(), &self.journal_name)?;
             let held = snapshot.metadata()?;
@@ -750,9 +778,24 @@ pub mod journal {
                     && named.nlink() == 1
                     && named.mode() & 0o022 == 0
                     && bytes == expected,
-                "job journal changed before history reaping"
+                "job journal changed before history retention"
             );
-            self.verify()?;
+            self.verify()
+        }
+
+        /// The caller supplies its history-retention policy. This compatibility
+        /// operation only removes the exact unchanged journal inspected under
+        /// this gate; it never removes staging, sidecars, source trees or the
+        /// gate itself. Hot lease scans use `archive_settled_pair_if_unchanged`
+        /// instead so the contentless gate cannot be stranded without its journal.
+        /// An ordinary unlink failure is best effort (`false`), while changed
+        /// evidence or an unsafe namespace is an error and must be retained.
+        pub fn remove_journal_if_unchanged(
+            &self,
+            snapshot: &File,
+            expected: &[u8],
+        ) -> Result<bool> {
+            self.ensure_journal_unchanged(snapshot, expected)?;
             if rustix::fs::unlinkat(
                 self.directory.as_fd(),
                 self.journal_name.as_c_str(),
@@ -767,12 +810,100 @@ pub mod journal {
             let _ = self.directory.sync_all();
             Ok(true)
         }
+
+        /// Move the exact inspected journal and its persistent gate into the
+        /// private `settled/` archive. The journal moves first so a crash can
+        /// leave at most a contentless orphan gate; neither payload staging nor
+        /// caller sidecars are touched. If the gate rename fails after the
+        /// journal moved, the journal is moved back whenever its hot name is
+        /// still free. Rename failure is best effort (`false`) except for
+        /// conflicting or unsafe archive evidence, which is an error.
+        ///
+        /// # Errors
+        /// Returns an error when the exact journal changed, its schema has
+        /// unmodeled fields, the lease namespace is unsafe, or conflicting
+        /// archive evidence already occupies either name.
+        pub fn archive_settled_pair_if_unchanged(
+            &self,
+            snapshot: &File,
+            expected: &[u8],
+        ) -> Result<bool> {
+            self.ensure_journal_unchanged(snapshot, expected)?;
+            let lease: DurableJobLease = serde_json::from_slice(expected)?;
+            ensure!(
+                serde_json::from_slice::<serde_json::Value>(expected)?
+                    == serde_json::to_value(&lease)?,
+                "unmodeled job journal fields retain evidence custody"
+            );
+            let archive = open_settled_archive(self.directory.as_fd())?;
+            ensure_archive_name_absent(archive.as_fd(), &self.journal_name, "settled journal")?;
+            ensure_archive_name_absent(archive.as_fd(), &self.gate_name, "settled recovery lock")?;
+            match rename_no_replace(
+                self.directory.as_fd(),
+                &self.journal_name,
+                archive.as_fd(),
+                &self.journal_name,
+            ) {
+                Ok(()) => {}
+                Err(error)
+                    if error.downcast_ref::<rustix::io::Errno>()
+                        == Some(&rustix::io::Errno::EXIST) =>
+                {
+                    return Err(error.context("settled journal archive name already exists"));
+                }
+                Err(_) => return Ok(false),
+            }
+            let _ = self.directory.sync_all();
+            let _ = archive.sync_all();
+            match rename_no_replace(
+                self.directory.as_fd(),
+                &self.gate_name,
+                archive.as_fd(),
+                &self.gate_name,
+            ) {
+                Ok(()) => {}
+                Err(error) => {
+                    // A two-rename pair cannot be atomic. Journal-first is the
+                    // safe crash order, but an ordinary gate rename failure is
+                    // not a crash: put the journal back whenever the hot name
+                    // is still free so later scans can retry the pair together.
+                    let rollback = rename_no_replace(
+                        archive.as_fd(),
+                        &self.journal_name,
+                        self.directory.as_fd(),
+                        &self.journal_name,
+                    );
+                    match rollback {
+                        Ok(()) => {
+                            let _ = archive.sync_all();
+                            let _ = self.directory.sync_all();
+                            if error.downcast_ref::<rustix::io::Errno>()
+                                == Some(&rustix::io::Errno::EXIST)
+                            {
+                                return Err(error
+                                    .context("settled recovery-lock archive name already exists"));
+                            }
+                            return Ok(false);
+                        }
+                        Err(rollback_error) => {
+                            return Err(error.context(format!(
+                                "settled recovery-lock archive rename failed and journal rollback failed: {rollback_error:#}"
+                            )));
+                        }
+                    }
+                }
+            }
+            let _ = self.directory.sync_all();
+            let _ = archive.sync_all();
+            Ok(true)
+        }
     }
 
-    fn publish_snapshot_name(
-        directory: BorrowedFd<'_>,
-        temporary: &CStr,
-        name: &CStr,
+    fn rename_no_replace(
+        old_directory: BorrowedFd<'_>,
+        old_name: &CStr,
+        new_directory: BorrowedFd<'_>,
+        new_name: &CStr,
     ) -> Result<()> {
         #[cfg(any(
             target_os = "linux",
@@ -782,10 +913,10 @@ pub mod journal {
         ))]
         {
             rustix::fs::renameat_with(
-                directory,
-                temporary,
-                directory,
-                name,
+                old_directory,
+                old_name,
+                new_directory,
+                new_name,
                 rustix::fs::RenameFlags::NOREPLACE,
             )?;
             Ok(())
@@ -797,11 +928,19 @@ pub mod journal {
             target_os = "redox"
         )))]
         {
-            let _ = (directory, temporary, name);
+            let _ = (old_directory, old_name, new_directory, new_name);
             anyhow::bail!(
-                "atomic no-replace journal snapshots are unsupported on this platform; current recovery evidence retained"
+                "atomic no-replace journal renames are unsupported on this platform; current recovery evidence retained"
             )
         }
+    }
+
+    fn publish_snapshot_name(
+        directory: BorrowedFd<'_>,
+        temporary: &CStr,
+        name: &CStr,
+    ) -> Result<()> {
+        rename_no_replace(directory, temporary, directory, name)
     }
 
     #[cfg(all(
@@ -3034,6 +3173,126 @@ mod tests {
                 b"unrelated retained source"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_archive_moves_the_exact_pair_and_rejects_changed_evidence() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for change in ["unchanged", "rewrite", "journal_conflict", "gate_conflict"] {
+            let directory = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let path = directory.path().join("lease.json");
+            let lease = DurableJobLease::new(
+                JobIdentity::new_local(),
+                4242,
+                None,
+                None,
+                1,
+                false,
+                true,
+                "blake3:archive-test".into(),
+            );
+            private_journal(&path, &serde_json::to_vec(&lease).unwrap());
+            let gate = journal::JobJournalGate::try_acquire(&path)
+                .unwrap()
+                .unwrap();
+            let (snapshot, bytes) = gate.read_snapshot().unwrap();
+            match change {
+                "unchanged" => {}
+                "rewrite" => std::fs::write(&path, b"updated journal").unwrap(),
+                "journal_conflict" | "gate_conflict" => {
+                    let archive = directory.path().join("settled");
+                    std::fs::create_dir(&archive).unwrap();
+                    std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                    let conflict = if change == "journal_conflict" {
+                        archive.join("lease.json")
+                    } else {
+                        archive.join("lease.recovery.lock")
+                    };
+                    private_journal(&conflict, b"conflicting evidence");
+                }
+                _ => unreachable!(),
+            }
+
+            let result = gate.archive_settled_pair_if_unchanged(&snapshot, &bytes);
+            if change == "unchanged" {
+                assert!(result.unwrap());
+                let archive = directory.path().join("settled");
+                assert!(!path.exists());
+                assert!(!path.with_extension("recovery.lock").exists());
+                assert_eq!(std::fs::read(archive.join("lease.json")).unwrap(), bytes);
+                assert_eq!(
+                    std::fs::read(archive.join("lease.recovery.lock")).unwrap(),
+                    b""
+                );
+            } else {
+                assert!(result.is_err(), "{change}");
+                let expected = if change == "rewrite" {
+                    b"updated journal".as_slice()
+                } else {
+                    bytes.as_slice()
+                };
+                assert_eq!(std::fs::read(&path).unwrap(), expected, "{change}");
+                assert!(path.with_extension("recovery.lock").is_file(), "{change}");
+                let archive = directory.path().join("settled");
+                if change == "rewrite" {
+                    assert!(!archive.exists());
+                } else if change == "journal_conflict" {
+                    assert_eq!(
+                        std::fs::read(archive.join("lease.json")).unwrap(),
+                        b"conflicting evidence"
+                    );
+                    assert!(!archive.join("lease.recovery.lock").exists());
+                } else {
+                    assert!(!archive.join("lease.json").exists());
+                    assert_eq!(
+                        std::fs::read(archive.join("lease.recovery.lock")).unwrap(),
+                        b"conflicting evidence"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_archive_rejects_unmodeled_journal_fields() {
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let path = directory.path().join("lease.json");
+        let lease = DurableJobLease::new(
+            JobIdentity::new_local(),
+            4242,
+            None,
+            None,
+            1,
+            false,
+            true,
+            "blake3:archive-test".into(),
+        );
+        let mut journal = serde_json::to_value(&lease).unwrap();
+        journal["future_evidence"] = serde_json::json!("must remain hot");
+        let bytes = serde_json::to_vec(&journal).unwrap();
+        private_journal(&path, &bytes);
+        let gate = journal::JobJournalGate::try_acquire(&path)
+            .unwrap()
+            .unwrap();
+        let (snapshot, snapshot_bytes) = gate.read_snapshot().unwrap();
+
+        assert!(
+            gate.archive_settled_pair_if_unchanged(&snapshot, &snapshot_bytes)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(path.with_extension("recovery.lock").is_file());
+        assert!(!directory.path().join("settled").exists());
     }
 
     #[cfg(unix)]
