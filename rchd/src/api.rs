@@ -23,7 +23,10 @@ use anyhow::{Context, Result, anyhow};
 use chrono::{Duration as ChronoDuration, Utc};
 use rch_common::RestartAdmissionResponse;
 use rch_common::job_identity::journal::{JobJournalGate, read_lease_bytes};
-use rch_common::job_identity::{DurableJobLease, LOCAL_WRAPPER_ID_PREFIX};
+use rch_common::job_identity::{
+    DurableJobLease, JobLifecycleState, LOCAL_WRAPPER_ID_PREFIX,
+    local_terminal_settlement_candidate,
+};
 use rch_common::process_identity::{OwnerPresence, ProcessIdentity, owner_presence};
 use rch_common::{
     ApiError, BuildHeartbeatRequest, BuildRecord, BuildStats, BypassRecord, BypassRecordStore,
@@ -4241,7 +4244,7 @@ fn scan_client_leases(lease_dir: &std::path::Path) -> Result<Vec<String>> {
 
 fn scan_client_leases_with(
     lease_dir: &std::path::Path,
-    mut before_reap: impl FnMut(&std::path::Path) -> Result<()>,
+    mut before_archive: impl FnMut(&std::path::Path) -> Result<()>,
 ) -> Result<Vec<String>> {
     let entries = match std::fs::read_dir(lease_dir) {
         Ok(entries) => entries,
@@ -4253,9 +4256,12 @@ fn scan_client_leases_with(
     let mut blocked = Vec::new();
     // Cleanup shares the admission scan. Bound logical payload bytes separately
     // from the mandatory census (the gate reads each payload at most three
-    // times). Exhaustion defers cleanup, never blockers.
+    // times). Exhaustion defers cleanup, never blockers. Settled-pair archive
+    // moves are bounded separately so a historical backlog cannot become one
+    // filesystem-sync burst.
     let mut payload_cleanup_jobs = 64_usize;
     let mut payload_cleanup_bytes = rch_common::job_identity::JOB_CUSTODY_RELEASE_MAX_BYTES;
+    let mut archive_budget = LEASE_ARCHIVE_BATCH_PER_SCAN;
     for entry in entries {
         let entry =
             entry.map_err(|error| anyhow!("cannot enumerate {}: {error}", lease_dir.display()))?;
@@ -4278,11 +4284,11 @@ fn scan_client_leases_with(
             owner_presence(lease.wrapper_pid, lease.owner_identity().as_ref())
         }) {
             blocked.push(lease.identity.local_wrapper_id);
-        } else if lease_reap_candidate(&path, &lease, now_unix_ms) {
+        } else if lease_retention_scan_candidate(&path, &lease, now_unix_ms, archive_budget) {
             // Writers and detached recovery own this same persistent gate.
             // The first read only identifies candidates; it cannot authorize
-            // unlinking a later journal epoch or an active owner's evidence.
-            before_reap(&path)?;
+            // archiving a later journal epoch or an active owner's evidence.
+            before_archive(&path)?;
             let Some(gate) = JobJournalGate::try_acquire(&path)? else {
                 continue;
             };
@@ -4293,34 +4299,54 @@ fn scan_client_leases_with(
                 owner_presence(current.wrapper_pid, current.owner_identity().as_ref())
             }) {
                 blocked.push(current.identity.local_wrapper_id);
-            } else if current == lease && lease_reap_candidate(&path, &current, now_unix_ms) {
-                if let Some(release) = &current.custody_release {
-                    let bytes = release
-                        .payloads
-                        .iter()
-                        .map(|payload| payload.bytes)
-                        .sum::<u64>();
-                    if payload_cleanup_jobs == 0 || bytes > payload_cleanup_bytes {
+            } else if current == lease {
+                let reap = lease_reap_candidate(&path, &current, now_unix_ms);
+                let payload_cleanup = reap && current.custody_release.is_some();
+                let legacy_archive = archive_budget > 0
+                    && !reap
+                    && lease_archive_candidate(&path, &current, now_unix_ms, || {
+                        owner_presence(current.wrapper_pid, current.owner_identity().as_ref())
+                    });
+                let archive = archive_budget > 0 && (reap || legacy_archive);
+                if payload_cleanup || archive {
+                    if !lease_json_exactly_modeled(&current_bytes, &current) {
                         continue;
                     }
-                    payload_cleanup_jobs -= 1;
-                    payload_cleanup_bytes -= bytes;
-                    match gate.remove_released_payloads_if_unchanged(&snapshot, &current_bytes) {
-                        Ok(true) => {}
-                        Ok(false) => continue,
-                        Err(error) => {
-                            // Unknown/changed payloads retain the exact index.
-                            // Optional history cleanup cannot make a finished
-                            // job block restart admission for everyone else.
-                            debug!(path = %path.display(), %error, "retaining released job evidence");
+                    if reap && let Some(release) = &current.custody_release {
+                        let bytes = release
+                            .payloads
+                            .iter()
+                            .map(|payload| payload.bytes)
+                            .sum::<u64>();
+                        if payload_cleanup_jobs == 0 || bytes > payload_cleanup_bytes {
                             continue;
                         }
+                        payload_cleanup_jobs -= 1;
+                        payload_cleanup_bytes -= bytes;
+                        match gate.remove_released_payloads_if_unchanged(&snapshot, &current_bytes)
+                        {
+                            Ok(true) => {}
+                            Ok(false) => continue,
+                            Err(error) => {
+                                // Unknown/changed payloads retain the exact index.
+                                // Optional history cleanup cannot make a finished
+                                // job block restart admission for everyone else.
+                                debug!(path = %path.display(), %error, "retaining released job evidence");
+                                continue;
+                            }
+                        }
+                    }
+                    // A released recipe follows its explicit bounded payload set;
+                    // no-recipe history retains the original one-hour policy, and
+                    // fully closed legacy recipes use the longer settled retention.
+                    // Either way the exact gate sibling moves with the journal.
+                    // Never touch source trees, retrieval stages or caller sidecars.
+                    if archive {
+                        let _ =
+                            gate.archive_settled_pair_if_unchanged(&snapshot, &current_bytes)?;
+                        archive_budget -= 1;
                     }
                 }
-                // A released recipe follows its explicit bounded payload set;
-                // no-recipe history retains the original policy. Keep gates,
-                // source trees, staging tombstones and caller outputs intact.
-                let _ = gate.remove_journal_if_unchanged(&snapshot, &current_bytes)?;
             }
         }
     }
@@ -4344,14 +4370,53 @@ fn torn_legacy_lease(path: &std::path::Path, bytes: &[u8]) -> bool {
             })
 }
 
+/// First-pass retention selection for the maintenance scan. Exact payload
+/// cleanup remains independent of the archive-move budget; legacy/no-recipe
+/// pair moves wait for that budget so small journals cannot starve large
+/// released payloads. The gated reload rechecks every bit of this policy.
+fn lease_retention_scan_candidate(
+    path: &std::path::Path,
+    lease: &DurableJobLease,
+    now_unix_ms: u64,
+    archive_budget: usize,
+) -> bool {
+    let reap = lease_reap_candidate(path, lease, now_unix_ms);
+    let payload_cleanup = reap && lease.custody_release.is_some();
+    let archive = archive_budget > 0
+        && (reap
+            || lease_archive_candidate(path, lease, now_unix_ms, || {
+                owner_presence(lease.wrapper_pid, lease.owner_identity().as_ref())
+            }));
+    payload_cleanup || archive
+}
+
+/// Whether the exact journal bytes round-trip through every field modeled by
+/// `DurableJobLease`. Unknown or explicitly null future evidence is retained
+/// hot rather than interpreted by a retention predicate written before it existed.
+pub(crate) fn lease_json_exactly_modeled(bytes: &[u8], lease: &DurableJobLease) -> bool {
+    let Ok(raw) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return false;
+    };
+    let Ok(modeled) = serde_json::to_value(lease) else {
+        return false;
+    };
+    raw == modeled
+}
+
 /// Scheduling release does not release evidence custody. Recovery is an opaque
 /// hook-owned recipe: even a retired one can name retained staging, failed
 /// delivery, original Cargo replay evidence or a predecessor journal. Keep its
 /// durable index unless the hook issues an exact final custody-release receipt.
-/// Unacknowledged no-recipe leases also remain inputs to background daemon
-/// settlement, whose abandoned-build threshold is longer than this history TTL.
+/// Once that receipt's exact payloads are gone, or when no recipe ever existed,
+/// the unchanged journal/gate pair may move to the settled archive instead of
+/// remaining hot. Unacknowledged no-recipe leases remain inputs to background
+/// daemon settlement, whose abandoned-build threshold is longer than this TTL.
 /// This predicate must not be used for restart blocking or source fencing.
-fn lease_reap_candidate(path: &std::path::Path, lease: &DurableJobLease, now_unix_ms: u64) -> bool {
+pub(crate) fn lease_reap_candidate(
+    path: &std::path::Path,
+    lease: &DurableJobLease,
+    now_unix_ms: u64,
+) -> bool {
     // A renamed/copied journal must not select a gate different from the
     // wrapper's canonical writer. Unknown identities remain evidence.
     let wrapper = &lease.identity.local_wrapper_id;
@@ -4372,9 +4437,68 @@ fn lease_reap_candidate(path: &std::path::Path, lease: &DurableJobLease, now_uni
 }
 
 /// How long an acknowledged terminal lease is kept after its last heartbeat
-/// before the scan may reap its explicitly released evidence or no-recipe file.
-/// Failed, archived, recovered and legacy evidence retains its existing policy.
+/// before the scan may archive its explicitly released evidence or no-recipe
+/// pair. Legacy evidence without a final custody receipt uses the longer
+/// settled-retention predicate below.
 const LEASE_REAP_RETENTION_MS: u64 = 60 * 60 * 1000;
+
+/// A fully settled legacy retrieval recipe can leave the hot lease directory
+/// once its wrapper is provably gone. Every field that still names work or
+/// custody must be affirmatively closed; unknown, malformed, live, unreturned,
+/// explicitly released but payload-bearing, or cancellation-unsettled evidence
+/// remains in place. A final custody-release receipt follows the shorter exact
+/// payload-cleanup path above instead.
+pub(crate) fn lease_archive_candidate(
+    path: &std::path::Path,
+    lease: &DurableJobLease,
+    now_unix_ms: u64,
+    wrapper_presence: impl FnOnce() -> OwnerPresence,
+) -> bool {
+    let wrapper = &lease.identity.local_wrapper_id;
+    let canonical_identity = wrapper
+        .strip_prefix(LOCAL_WRAPPER_ID_PREFIX)
+        .is_some_and(|suffix| Uuid::parse_str(suffix).is_ok_and(|uuid| uuid.to_string() == suffix));
+    if lease.schema_version != 1
+        || !canonical_identity
+        || path.file_stem().and_then(|stem| stem.to_str()) != Some(wrapper.as_str())
+        || lease.state != JobLifecycleState::Finished
+        || !lease.terminal_acknowledged
+        || lease.custody_release.is_some()
+        || now_unix_ms.saturating_sub(lease.heartbeat_unix_ms) < LEASE_ARCHIVE_RETENTION_MS
+    {
+        return false;
+    }
+    let Some(recipe) = lease.recovery.as_ref() else {
+        return false;
+    };
+    // Reuse the settlement gate rather than growing a second interpretation
+    // of cancellation evidence. It validates the recipe's canonical writer,
+    // build, worker, source-custody shape, exact execution result, and the
+    // success/failure cancellation proof. The archive adds stricter custody:
+    // every release flag must be affirmatively true even when a legacy recipe
+    // did not own that resource.
+    let closed = |name: &str| recipe.get(name).and_then(serde_json::Value::as_bool) == Some(true);
+    let legacy_v2 = recipe.get("version").and_then(serde_json::Value::as_u64) == Some(2)
+        && recipe
+            .get("source_sync")
+            .is_none_or(|value| value.is_null());
+    local_terminal_settlement_candidate(lease)
+        && legacy_v2
+        && closed("retired")
+        && closed("sources_released")
+        && closed("pair_released")
+        && closed("tree_retired")
+        && wrapper_presence() == OwnerPresence::Absent
+}
+
+/// How long a fully settled evidence-carrying legacy lease stays in the hot
+/// directory before the scan moves its exact journal/gate pair into `settled/`.
+pub(crate) const LEASE_ARCHIVE_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Settled-pair archive attempts per scan. A large historical backlog drains
+/// across bounded maintenance/admission scans instead of turning one scan into
+/// a filesystem-sync burst.
+pub(crate) const LEASE_ARCHIVE_BATCH_PER_SCAN: usize = 64;
 
 /// Heartbeat age past which a lease whose wrapper owner is provably absent is
 /// treated as abandoned for restart-admission purposes. Wrappers heartbeat
@@ -4398,9 +4522,9 @@ const DEAD_WRAPPER_HEARTBEAT_STALE_MS: u64 = 15 * 60 * 1000;
 /// `wrapper_presence` is a thunk so the durable identity probe only
 /// runs for leases that already passed the cheap heartbeat-staleness filter.
 /// A lease whose recovery recipe is not retired is the only authority that
-/// can release its worker-side source claim (`rch jobs recover`). Reaping it
-/// after its wrapper died stranded the claim forever and fenced every
-/// overlapping build on that worker (bd-dmg2k: 69 such claims fleet-wide).
+/// can release its worker-side source claim (`rch jobs recover`). Treating it
+/// as disposable after its wrapper died stranded the claim forever and fenced
+/// every overlapping build on that worker (bd-dmg2k: 69 such claims fleet-wide).
 /// Worker source fencing applies to unretired recipes that name source roots,
 /// a source pair, or a tree to retire. Journal custody has a separate, broader
 /// retention predicate.
@@ -9283,7 +9407,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_reaps_only_nonblocking_stale_leases_and_reports_blockers() {
+    fn scan_archives_only_nonblocking_stale_leases_and_reports_blockers() {
         let directory = tempfile::Builder::new()
             .disable_cleanup(true)
             .tempdir()
@@ -9296,16 +9420,16 @@ mod tests {
             path
         };
 
-        // Blocking: fresh heartbeat — must be reported, never reaped.
+        // Blocking: fresh heartbeat — must be reported, never archived.
         let fresh = make_test_lease(now, 1);
         let fresh_path = write(&fresh);
         // Non-blocking and past retention: terminal + acknowledged, ancient
-        // heartbeat — must be reaped.
+        // heartbeat — must leave the hot directory as an exact archived pair.
         let mut done = make_test_lease(now - LEASE_REAP_RETENTION_MS - 1, 1);
         done.acknowledge_terminal(now - LEASE_REAP_RETENTION_MS - 1);
         let done_path = write(&done);
         // Non-blocking but INSIDE retention: terminal + acknowledged, recent
-        // heartbeat — kept for post-mortem, not reaped, not reported.
+        // heartbeat — kept for post-mortem, not archived, not reported.
         let mut recent = make_test_lease(now - 1000, 1);
         recent.acknowledge_terminal(now - 1000);
         let recent_path = write(&recent);
@@ -9314,10 +9438,74 @@ mod tests {
 
         let blocked = scan_client_leases(dir).unwrap();
         assert_eq!(blocked, vec![fresh.identity.local_wrapper_id]);
-        assert!(!done_path.exists(), "stale non-blocker reaped");
+        assert!(
+            !done_path.exists(),
+            "stale non-blocker left the hot directory"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("settled").join(done_path.file_name().unwrap())).unwrap(),
+            serde_json::to_vec(&done).unwrap()
+        );
+        assert!(
+            dir.join("settled")
+                .join(
+                    done_path
+                        .with_extension("recovery.lock")
+                        .file_name()
+                        .unwrap()
+                )
+                .is_file(),
+            "the exact gate sibling archived with the journal"
+        );
         assert!(recent_path.exists(), "recent non-blocker kept");
         assert!(fresh_path.exists(), "blocker kept");
         assert!(dir.join("README.txt").exists(), "non-json untouched");
+    }
+
+    #[test]
+    fn scan_retention_candidate_keeps_payload_cleanup_independent_of_archive_budget() {
+        use rch_common::job_identity::JobLeaseCustodyRelease;
+
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        let mut released = make_test_lease(stale, std::process::id());
+        released.acknowledge_terminal(stale);
+        released.exit_code = Some(0);
+        released.recovery = Some(serde_json::json!({"completed-hook-proof": true}));
+        released.custody_release = Some(JobLeaseCustodyRelease {
+            version: 1,
+            recovery_blake3: blake3::hash(
+                &serde_json::to_vec(released.recovery.as_ref().unwrap()).unwrap(),
+            )
+            .to_hex()
+            .to_string(),
+            payloads: Vec::new(),
+        });
+        let released_path =
+            std::path::PathBuf::from(format!("{}.json", released.identity.local_wrapper_id));
+        assert!(lease_retention_scan_candidate(
+            &released_path,
+            &released,
+            now,
+            0
+        ));
+
+        let mut no_recipe = make_test_lease(stale, std::process::id());
+        no_recipe.acknowledge_terminal(stale);
+        let no_recipe_path =
+            std::path::PathBuf::from(format!("{}.json", no_recipe.identity.local_wrapper_id));
+        assert!(!lease_retention_scan_candidate(
+            &no_recipe_path,
+            &no_recipe,
+            now,
+            0
+        ));
+        assert!(lease_retention_scan_candidate(
+            &no_recipe_path,
+            &no_recipe,
+            now,
+            LEASE_ARCHIVE_BATCH_PER_SCAN
+        ));
     }
 
     #[test]
@@ -9424,7 +9612,19 @@ mod tests {
                 );
             } else {
                 assert!(payloads.iter().all(|(name, _)| !dir.join(name).exists()));
-                assert!(path.with_extension("recovery.lock").is_file());
+                assert!(!path.with_extension("recovery.lock").exists());
+                let archive = dir.join("settled");
+                assert_eq!(
+                    std::fs::read(archive.join(path.file_name().unwrap())).unwrap(),
+                    journal,
+                    "{case}: archived journal bytes changed"
+                );
+                assert!(
+                    archive
+                        .join(path.with_extension("recovery.lock").file_name().unwrap())
+                        .is_file(),
+                    "{case}: exact gate sibling did not archive"
+                );
             }
             assert_eq!(std::fs::read(unrelated).unwrap(), b"caller-owned output");
             assert!(fresh_path.is_file(), "{case}: cleanup lost a live blocker");
@@ -9496,7 +9696,23 @@ mod tests {
         let _completed = ctx.client_lease_scans.acquire().await.unwrap();
 
         assert!(!payload_path.exists());
-        assert!(released_path.with_extension("recovery.lock").is_file());
+        assert!(!released_path.with_extension("recovery.lock").exists());
+        let archive = ctx.client_lease_dir.join("settled");
+        assert!(
+            archive.join(released_path.file_name().unwrap()).is_file(),
+            "maintenance did not archive the released journal"
+        );
+        assert!(
+            archive
+                .join(
+                    released_path
+                        .with_extension("recovery.lock")
+                        .file_name()
+                        .unwrap(),
+                )
+                .is_file(),
+            "maintenance did not archive the exact gate sibling"
+        );
         for path in [active_path, recent_path, retained_path, foreign_path] {
             assert!(path.is_file(), "maintenance removed {}", path.display());
         }
@@ -9602,6 +9818,289 @@ mod tests {
         assert!(scan_client_leases(dir).is_err());
     }
 
+    fn settled_test_recovery(lease: &DurableJobLease, returned: i32) -> serde_json::Value {
+        serde_json::json!({
+            "version": 2,
+            "wrapper_id": lease.identity.local_wrapper_id.as_str(),
+            "build_id": lease.identity.remote_build_id,
+            "worker": {"id": lease.worker_id.as_deref()},
+            "source_roots": ["/worker/source"],
+            "source_authority_namespace": "current",
+            "pair": null,
+            "retire_root": null,
+            "sources_released": true,
+            "pair_released": true,
+            "tree_retired": true,
+            "retired": true,
+            "returned": returned,
+            "prepared": true,
+            "execution_started": true,
+            "exit_code": returned,
+            "preparation_cancelled": false,
+        })
+    }
+
+    fn write_settled_test_lease(
+        directory: &std::path::Path,
+        heartbeat_unix_ms: u64,
+        wrapper_pid: u32,
+    ) -> (DurableJobLease, std::path::PathBuf, Vec<u8>) {
+        let mut lease = make_test_lease(heartbeat_unix_ms, wrapper_pid);
+        lease.exit_code = Some(0);
+        lease.recovery = Some(settled_test_recovery(&lease, 0));
+        lease.acknowledge_terminal(heartbeat_unix_ms);
+        let path = directory.join(format!("{}.json", lease.identity.local_wrapper_id));
+        let bytes = serde_json::to_vec(&lease).unwrap();
+        write_private_test_journal(&path, &bytes);
+        (lease, path, bytes)
+    }
+
+    #[test]
+    fn scan_archives_a_fully_settled_journal_and_gate_without_deleting_evidence() {
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_ARCHIVE_RETENTION_MS - 1;
+        let dead_pid = 4_194_304 * 2;
+        let (_lease, path, bytes) = write_settled_test_lease(directory.path(), stale, dead_pid);
+        // A failed retrieval is archivable only with the exact settled
+        // cancellation proof; prove that positive path as well as the zero exit.
+        let (mut failed, failed_path, _) =
+            write_settled_test_lease(directory.path(), stale, dead_pid);
+        failed.exit_code = Some(1);
+        {
+            let recipe = failed.recovery.as_mut().unwrap();
+            recipe["returned"] = serde_json::json!(1);
+            recipe["exit_code"] = serde_json::json!(1);
+            recipe["source_cancellation_settled"] = serde_json::json!(true);
+        }
+        let failed_bytes = serde_json::to_vec(&failed).unwrap();
+        std::fs::write(&failed_path, &failed_bytes).unwrap();
+
+        assert!(scan_client_leases(directory.path()).unwrap().is_empty());
+
+        for path in [&path, &failed_path] {
+            assert!(!path.exists(), "settled journal left in the hot directory");
+            assert!(
+                !path.with_extension("recovery.lock").exists(),
+                "settled gate left in the hot directory"
+            );
+        }
+        let archive = directory.path().join("settled");
+        for (path, bytes) in [(&path, &bytes), (&failed_path, &failed_bytes)] {
+            assert_eq!(
+                std::fs::read(archive.join(path.file_name().unwrap()))
+                    .unwrap()
+                    .as_slice(),
+                bytes.as_slice()
+            );
+            assert_eq!(
+                std::fs::read(
+                    archive.join(path.with_extension("recovery.lock").file_name().unwrap(),)
+                )
+                .unwrap(),
+                b""
+            );
+        }
+        assert_eq!(
+            scan_client_leases(directory.path()).unwrap(),
+            Vec::<String>::new(),
+            "archived evidence must not re-enter restart admission"
+        );
+    }
+
+    #[test]
+    fn scan_retains_unmodeled_future_journal_fields_without_blocking_restart() {
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        let mut lease = make_test_lease(stale, 1);
+        lease.acknowledge_terminal(stale);
+        let mut journal = serde_json::to_value(&lease).unwrap();
+        journal["future_evidence"] = serde_json::json!("not interpreted by this daemon");
+        let bytes = serde_json::to_vec(&journal).unwrap();
+        let path = directory
+            .path()
+            .join(format!("{}.json", lease.identity.local_wrapper_id));
+        write_private_test_journal(&path, &bytes);
+
+        assert!(scan_client_leases(directory.path()).unwrap().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(!directory.path().join("settled").exists());
+    }
+
+    #[test]
+    fn scan_bounds_settled_archive_moves_to_a_small_batch_per_pass() {
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_ARCHIVE_RETENTION_MS - 1;
+        let dead_pid = 4_194_304 * 2;
+        for _ in 0..=LEASE_ARCHIVE_BATCH_PER_SCAN {
+            write_settled_test_lease(directory.path(), stale, dead_pid);
+        }
+
+        assert!(scan_client_leases(directory.path()).unwrap().is_empty());
+
+        let hot_json = std::fs::read_dir(directory.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+            .count();
+        let archived_json = std::fs::read_dir(directory.path().join("settled"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+            .count();
+        assert_eq!(archived_json, LEASE_ARCHIVE_BATCH_PER_SCAN);
+        assert_eq!(hot_json, 1);
+    }
+
+    #[test]
+    fn scan_retains_settled_looking_journals_until_every_closure_proof_is_present() {
+        for case in [
+            "recent",
+            "uncertain_owner",
+            "queued_unacknowledged",
+            "unretired",
+            "unreleased",
+            "cancellation_pending",
+            "wrong_exit",
+            "missing_return",
+            "unexecuted",
+            "failure_cancellation_unsettled",
+            "malformed_source_custody",
+            "source_sync_shaped_v2",
+            "interrupted_source_sync_v3",
+        ] {
+            let directory = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+            let stale = now - LEASE_ARCHIVE_RETENTION_MS - 1;
+            let dead_pid = 4_194_304 * 2;
+            let heartbeat = if case == "recent" { now - 1000 } else { stale };
+            let pid = if case == "uncertain_owner" {
+                1
+            } else {
+                dead_pid
+            };
+            let (mut lease, path, bytes) =
+                write_settled_test_lease(directory.path(), heartbeat, pid);
+            match case {
+                "recent" | "uncertain_owner" => {}
+                "queued_unacknowledged" => {
+                    lease.state = JobLifecycleState::Queued;
+                    lease.terminal_acknowledged = false;
+                    lease.exit_code = None;
+                }
+                "unretired" => {
+                    lease.recovery.as_mut().unwrap()["retired"] = serde_json::json!(false)
+                }
+                "unreleased" => {
+                    lease.recovery.as_mut().unwrap()["sources_released"] = serde_json::json!(false)
+                }
+                "cancellation_pending" => {
+                    lease.recovery.as_mut().unwrap()["preparation_cancelled"] =
+                        serde_json::json!(true)
+                }
+                "wrong_exit" => lease.exit_code = Some(1),
+                "missing_return" => {
+                    lease.recovery.as_mut().unwrap()["returned"] = serde_json::Value::Null
+                }
+                "unexecuted" => {
+                    lease.recovery.as_mut().unwrap()["execution_started"] = serde_json::json!(false)
+                }
+                "failure_cancellation_unsettled" => {
+                    lease.exit_code = Some(1);
+                    let recipe = lease.recovery.as_mut().unwrap();
+                    recipe["returned"] = serde_json::json!(1);
+                    recipe["exit_code"] = serde_json::json!(1);
+                }
+                "malformed_source_custody" => {
+                    lease.recovery.as_mut().unwrap()["source_roots"] = serde_json::json!({})
+                }
+                "source_sync_shaped_v2" => {
+                    lease.recovery.as_mut().unwrap()["source_sync"] = serde_json::json!({
+                        "uploads_complete": true,
+                        "report": {"roots": []}
+                    })
+                }
+                "interrupted_source_sync_v3" => {
+                    lease.exit_code = Some(1);
+                    lease.recovery = Some(serde_json::json!({
+                        "version": 3,
+                        "wrapper_id": lease.identity.local_wrapper_id.as_str(),
+                        "build_id": lease.identity.remote_build_id,
+                        "worker": {
+                            "id": lease.worker_id.as_deref(),
+                            "host": "worker.invalid",
+                            "user": "builder",
+                            "identity_file": "/unused/key",
+                            "total_slots": 1,
+                            "priority": 100,
+                            "tags": []
+                        },
+                        "identity": "abc123",
+                        "completion": "/worker/recovery-42-abc123.done",
+                        "source_authority_namespace": "current",
+                        "source_roots": ["/worker/source", "/worker/workspace"],
+                        "project_root": "/caller/source/subdirectory",
+                        "expected_triple": "",
+                        "prepared": false,
+                        "execution_started": false,
+                        "preparation_cancelled": true,
+                        "allow_foreign": false,
+                        "package_archive": false,
+                        "returned": 1,
+                        "retired": true,
+                        "sources_released": true,
+                        "tree_retired": true,
+                        "pair_released": true,
+                        "phases": [],
+                        "source_cancellation_settled": true,
+                        "source_sync": {"uploads_complete": false, "report": {"roots": [
+                            {"local_root": "/caller/source", "remote_root": "/worker/source", "mode": "full"},
+                            {"local_root": "/caller/workspace", "remote_root": "/worker/workspace", "mode": "workspace_metadata"}
+                        ]}}
+                    }));
+                }
+                _ => unreachable!(),
+            }
+            let bytes = if matches!(case, "recent" | "uncertain_owner") {
+                bytes
+            } else {
+                let bytes = serde_json::to_vec(&lease).unwrap();
+                std::fs::write(&path, &bytes).unwrap();
+                bytes
+            };
+
+            let blocked = scan_client_leases(directory.path()).unwrap();
+            // Even the queued/unacknowledged fixture is not a restart blocker:
+            // its wrapper is absent and its stale ownership is durable input to
+            // background recovery. The assertion that matters here is custody:
+            // none of these partly settled shapes may enter the archive.
+            assert!(blocked.is_empty(), "{case}: {blocked:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{case}");
+            assert!(
+                !directory
+                    .path()
+                    .join("settled")
+                    .join(path.file_name().unwrap())
+                    .exists(),
+                "{case} reached the settled archive"
+            );
+        }
+    }
+
     #[test]
     fn scan_retains_current_recovery_after_worker_source_is_released() {
         let dir = tempfile::Builder::new()
@@ -9634,7 +10133,7 @@ mod tests {
         assert!(blocked.is_empty(), "{blocked:?}");
         assert!(
             owns_source.exists(),
-            "the only authority able to release a worker claim was reaped"
+            "the only authority able to release a worker claim was archived"
         );
         assert!(
             retired.exists(),
@@ -9765,7 +10264,15 @@ mod tests {
             );
             assert!(
                 !ordinary_path.exists(),
-                "canonical acknowledged history still reaps"
+                "canonical acknowledged history still leaves the hot directory"
+            );
+            assert!(
+                directory
+                    .path()
+                    .join("settled")
+                    .join(ordinary_path.file_name().unwrap())
+                    .is_file(),
+                "canonical acknowledged history still archives"
             );
         }
     }
@@ -9827,7 +10334,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_does_not_reap_a_journal_held_by_the_shared_writer_gate() {
+    fn scan_does_not_archive_a_journal_held_by_the_shared_writer_gate() {
         use std::os::unix::fs::MetadataExt;
         let directory = tempfile::Builder::new()
             .disable_cleanup(true)
@@ -9848,11 +10355,20 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         drop(gate);
         assert!(scan_client_leases(directory.path()).unwrap().is_empty());
-        assert!(!path.exists(), "acknowledged no-recipe history still reaps");
+        assert!(
+            !path.exists(),
+            "acknowledged no-recipe history still archives"
+        );
+        assert!(!path.with_extension("recovery.lock").exists());
         assert_eq!(
-            std::fs::metadata(path.with_extension("recovery.lock"))
-                .unwrap()
-                .ino(),
+            std::fs::metadata(
+                directory
+                    .path()
+                    .join("settled")
+                    .join(path.with_extension("recovery.lock").file_name().unwrap(),),
+            )
+            .unwrap()
+            .ino(),
             inode
         );
     }

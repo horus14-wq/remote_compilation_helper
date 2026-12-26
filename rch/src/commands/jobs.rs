@@ -1692,6 +1692,20 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn job_listing_does_not_parse_the_settled_archive_as_current_work() {
+        let retained = tempfile::tempdir().unwrap().keep();
+        let archive = retained.join("settled");
+        std::fs::create_dir(&archive).unwrap();
+        std::fs::write(archive.join("corrupt.json"), b"{\"identity\":").unwrap();
+
+        let listing = read_job_listing(&retained).unwrap();
+        assert_eq!(listing["complete"], true);
+        assert_eq!(listing["jobs"], json!([]));
+        assert_eq!(listing["journal_errors"], json!([]));
+    }
+
+    #[cfg(unix)]
     fn write_private_job_evidence(path: &std::path::Path, bytes: &[u8]) {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;

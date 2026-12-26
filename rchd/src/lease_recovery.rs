@@ -487,7 +487,9 @@ struct RecoveryCandidate {
 /// Only dead source owners, pending daemon handoffs, or acknowledged
 /// cancellations lacking worker settlement enter the queue. Unreadable or
 /// noncanonical journals are not execution authority; the separate restart
-/// scan retains its fail-closed treatment of bad evidence.
+/// scan retains its fail-closed treatment of bad evidence. This inventory stays
+/// read-only so the single maintenance/admission scanner remains the only
+/// retention writer and cannot archive a pair underneath another scan.
 fn recoverable_candidates(
     lease_dir: &Path,
     now_unix_ms: u64,
@@ -4267,6 +4269,60 @@ mod tests {
     fn missing_lease_directory_has_no_candidates() {
         let dir = tempfile::tempdir().unwrap();
         assert!(recoverable_lease_ids(&dir.path().join("absent"), 0, |_| false).is_empty());
+    }
+
+    #[test]
+    fn inventory_neither_recovers_nor_archives_fully_settled_leases() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 100 * 24 * 60 * 60 * 1000;
+        let stale = now - crate::api::LEASE_ARCHIVE_RETENTION_MS - 1;
+        let mut settled = lease(stale, 4242, serde_json::json!({}));
+        settled.exit_code = Some(0);
+        settled.recovery = Some(serde_json::json!({
+            "version": 2,
+            "wrapper_id": settled.identity.local_wrapper_id.as_str(),
+            "build_id": settled.identity.remote_build_id,
+            "worker": {"id": settled.worker_id.as_deref()},
+            "source_roots": ["/worker/source"],
+            "source_authority_namespace": "current",
+            "pair": null,
+            "retire_root": null,
+            "sources_released": true,
+            "pair_released": true,
+            "tree_retired": true,
+            "retired": true,
+            "returned": 0,
+            "prepared": true,
+            "execution_started": true,
+            "exit_code": 0,
+            "preparation_cancelled": false,
+        }));
+        settled.acknowledge_terminal(stale);
+        let path = dir
+            .path()
+            .join(format!("{}.json", settled.identity.local_wrapper_id));
+        let bytes = serde_json::to_vec(&settled).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut ordinary = lease(stale, 4343, serde_json::json!({}));
+        ordinary.recovery = None;
+        ordinary.acknowledge_terminal(stale);
+        let ordinary_path = dir
+            .path()
+            .join(format!("{}.json", ordinary.identity.local_wrapper_id));
+        let ordinary_bytes = serde_json::to_vec(&ordinary).unwrap();
+        std::fs::write(&ordinary_path, &ordinary_bytes).unwrap();
+
+        assert!(
+            recoverable_candidates(dir.path(), now, |_| OwnerPresence::Absent, None).is_empty()
+        );
+        assert!(path.exists());
+        assert!(ordinary_path.exists());
+        assert!(!path.with_extension("recovery.lock").exists());
+        assert!(!ordinary_path.with_extension("recovery.lock").exists());
+        assert!(
+            !dir.path().join("settled").exists(),
+            "the read-only recovery inventory must not become a retention writer"
+        );
     }
 
     #[test]
