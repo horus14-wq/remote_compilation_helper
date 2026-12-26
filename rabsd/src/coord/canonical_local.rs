@@ -420,7 +420,7 @@ fn acquire_target_cache_lock<'a>(
 
 fn next_root_tick(sequence: &AtomicU64) -> io::Result<u64> {
     sequence
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             value.checked_add(1)
         })
         .map(|previous| previous + 1)
