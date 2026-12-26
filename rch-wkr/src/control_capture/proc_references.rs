@@ -151,10 +151,10 @@ fn scan_process<W: Write>(
                 decimal_id(&task.file_name()).ok_or_else(|| io::Error::other("invalid task ID"))?;
             saw_leader |= tid == pid;
             let path = task.path();
-            if let Err(error) = scan_task(&path, paths) {
-                if tid == pid || !vanished_entry(&path, &error) {
-                    return Err(error);
-                }
+            if let Err(error) = scan_task(&path, paths)
+                && (tid == pid || !vanished_entry(&path, &error))
+            {
+                return Err(error);
             }
         }
         if !saw_leader {
