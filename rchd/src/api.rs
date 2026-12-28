@@ -9865,8 +9865,9 @@ mod tests {
         let stale = now - LEASE_ARCHIVE_RETENTION_MS - 1;
         let dead_pid = 4_194_304 * 2;
         let (_lease, path, bytes) = write_settled_test_lease(directory.path(), stale, dead_pid);
-        // A failed retrieval is archivable only with the exact settled
-        // cancellation proof; prove that positive path as well as the zero exit.
+        // A failed retrieval is archivable only with exact cancellation
+        // closure; prove the positive settlement and strict negative-absence
+        // proof as well as the zero exit.
         let (mut failed, failed_path, _) =
             write_settled_test_lease(directory.path(), stale, dead_pid);
         failed.exit_code = Some(1);
@@ -9878,10 +9879,21 @@ mod tests {
         }
         let failed_bytes = serde_json::to_vec(&failed).unwrap();
         std::fs::write(&failed_path, &failed_bytes).unwrap();
+        let (mut absent, absent_path, _) =
+            write_settled_test_lease(directory.path(), stale, dead_pid);
+        absent.exit_code = Some(1);
+        {
+            let recipe = absent.recovery.as_mut().unwrap();
+            recipe["returned"] = serde_json::json!(1);
+            recipe["exit_code"] = serde_json::json!(1);
+            recipe["source_cancellation_absent_after_retirement"] = serde_json::json!(true);
+        }
+        let absent_bytes = serde_json::to_vec(&absent).unwrap();
+        std::fs::write(&absent_path, &absent_bytes).unwrap();
 
         assert!(scan_client_leases(directory.path()).unwrap().is_empty());
 
-        for path in [&path, &failed_path] {
+        for path in [&path, &failed_path, &absent_path] {
             assert!(!path.exists(), "settled journal left in the hot directory");
             assert!(
                 !path.with_extension("recovery.lock").exists(),
@@ -9889,7 +9901,11 @@ mod tests {
             );
         }
         let archive = directory.path().join("settled");
-        for (path, bytes) in [(&path, &bytes), (&failed_path, &failed_bytes)] {
+        for (path, bytes) in [
+            (&path, &bytes),
+            (&failed_path, &failed_bytes),
+            (&absent_path, &absent_bytes),
+        ] {
             assert_eq!(
                 std::fs::read(archive.join(path.file_name().unwrap()))
                     .unwrap()
@@ -9976,6 +9992,9 @@ mod tests {
             "missing_return",
             "unexecuted",
             "failure_cancellation_unsettled",
+            "failure_cancellation_absence_contradicted",
+            "failure_cancellation_absence_malformed",
+            "failure_cancellation_absence_inexact_exit",
             "malformed_source_custody",
             "source_sync_shaped_v2",
             "interrupted_source_sync_v3",
@@ -10024,6 +10043,29 @@ mod tests {
                     let recipe = lease.recovery.as_mut().unwrap();
                     recipe["returned"] = serde_json::json!(1);
                     recipe["exit_code"] = serde_json::json!(1);
+                }
+                "failure_cancellation_absence_contradicted" => {
+                    lease.exit_code = Some(1);
+                    let recipe = lease.recovery.as_mut().unwrap();
+                    recipe["returned"] = serde_json::json!(1);
+                    recipe["exit_code"] = serde_json::json!(1);
+                    recipe["source_cancellation_absent_after_retirement"] = serde_json::json!(true);
+                    recipe["source_cancellation_settled"] = serde_json::json!(false);
+                }
+                "failure_cancellation_absence_malformed" => {
+                    lease.exit_code = Some(1);
+                    let recipe = lease.recovery.as_mut().unwrap();
+                    recipe["returned"] = serde_json::json!(1);
+                    recipe["exit_code"] = serde_json::json!(1);
+                    recipe["source_cancellation_absent_after_retirement"] =
+                        serde_json::json!("true");
+                }
+                "failure_cancellation_absence_inexact_exit" => {
+                    lease.exit_code = Some(0);
+                    let recipe = lease.recovery.as_mut().unwrap();
+                    recipe["returned"] = serde_json::json!(1);
+                    recipe["exit_code"] = serde_json::json!(1);
+                    recipe["source_cancellation_absent_after_retirement"] = serde_json::json!(true);
                 }
                 "malformed_source_custody" => {
                     lease.recovery.as_mut().unwrap()["source_roots"] = serde_json::json!({})
