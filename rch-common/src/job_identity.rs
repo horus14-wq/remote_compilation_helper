@@ -2498,6 +2498,14 @@ pub fn source_sync_recovery_is_valid(recipe: &serde_json::Value) -> bool {
         Some(Value::Bool(settled)) => Some(*settled),
         _ => return false,
     };
+    let cancellation_absent = match object.get("source_cancellation_absent_after_retirement") {
+        None => false,
+        Some(Value::Bool(absent)) => *absent,
+        _ => return false,
+    };
+    if cancellation_absent {
+        return false;
+    }
     let (Some(cancelled), Some(released), Some(tree_retired), Some(pair_released), Some(retired)) = (
         flag("preparation_cancelled"),
         flag("sources_released"),
@@ -2540,8 +2548,9 @@ pub fn source_sync_recovery_is_valid(recipe: &serde_json::Value) -> bool {
 /// The client must claim and reload the original journal, recheck this predicate,
 /// validate the complete recipe and retained delivery evidence, then use only
 /// local settlement operations. In particular, a failed legacy delivery without
-/// an exact cancellation acknowledgement still needs worker discovery and must
-/// remain subject to worker network admission.
+/// either an exact positive cancellation acknowledgement or a strict
+/// post-retirement absence proof still needs worker discovery and must remain
+/// subject to worker network admission.
 #[must_use]
 pub fn local_terminal_settlement_candidate(lease: &DurableJobLease) -> bool {
     use serde_json::Value;
@@ -2585,8 +2594,13 @@ pub fn local_terminal_settlement_candidate(lease: &DurableJobLease) -> bool {
     {
         return false;
     }
+    let cancellation_absent = match recipe.get("source_cancellation_absent_after_retirement") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return false,
+    };
     match recipe["version"].as_u64() {
-        Some(3) => return source_sync_recovery_is_valid(recipe),
+        Some(3) => return source_sync_recovery_is_valid(recipe) && !cancellation_absent,
         Some(2) if recipe.get("source_sync").is_none_or(Value::is_null) => {}
         _ => return false,
     }
@@ -2616,16 +2630,26 @@ pub fn local_terminal_settlement_candidate(lease: &DurableJobLease) -> bool {
         }
         _ => return false,
     };
+    if cancellation_absent && (cancellation_settled.is_some() || preparation_cancelled) {
+        return false;
+    }
     if returned == 0 {
         prepared
             && execution_started
             && recipe["exit_code"].as_i64() == Some(0)
             && !preparation_cancelled
             && cancellation_settled.is_none()
+            && !cancellation_absent
     } else {
-        cancellation_settled == Some(true)
-            && (recipe["source_roots"].as_array().is_some_and(Vec::is_empty)
-                || source_namespace.is_some())
+        let source_roots = recipe.get("source_roots").and_then(Value::as_array);
+        let positive_settlement = cancellation_settled == Some(true)
+            && (source_roots.is_some_and(Vec::is_empty) || source_namespace.is_some());
+        let negative_settlement = cancellation_absent
+            && prepared
+            && execution_started
+            && lease.exit_code == Some(returned)
+            && source_roots.is_some_and(|roots| !roots.is_empty());
+        positive_settlement || negative_settlement
     }
 }
 
@@ -2776,6 +2800,14 @@ mod tests {
             ("go_compilation_only", serde_json::json!({})),
             ("cargo_stdout", serde_json::json!({})),
             ("source_cancellation_settled", serde_json::json!(true)),
+            (
+                "source_cancellation_absent_after_retirement",
+                serde_json::json!(true),
+            ),
+            (
+                "source_cancellation_absent_after_retirement",
+                serde_json::Value::Null,
+            ),
             ("source_authority_namespace", serde_json::json!("legacy")),
         ] {
             let mut lease = source_sync_settlement_lease();
@@ -2908,6 +2940,64 @@ mod tests {
         failed.recovery.as_mut().unwrap()["prepared"] = serde_json::json!(false);
         failed.recovery.as_mut().unwrap()["execution_started"] = serde_json::json!(false);
         assert!(local_terminal_settlement_candidate(&failed));
+    }
+
+    #[test]
+    fn local_terminal_settlement_admits_only_exact_negative_cancellation_proof() {
+        let mut lease = local_settlement_lease(101);
+        lease.exit_code = Some(101);
+        {
+            let recipe = lease.recovery.as_mut().unwrap();
+            recipe["source_cancellation_settled"] = serde_json::Value::Null;
+            recipe["source_authority_namespace"] = serde_json::Value::Null;
+            recipe["source_cancellation_absent_after_retirement"] = serde_json::json!(true);
+        }
+        assert!(local_terminal_settlement_candidate(&lease));
+        lease.recovery.as_mut().unwrap()["source_authority_namespace"] =
+            serde_json::json!("legacy");
+        assert!(local_terminal_settlement_candidate(&lease));
+
+        for (field, value) in [
+            (
+                "source_cancellation_absent_after_retirement",
+                serde_json::json!(false),
+            ),
+            (
+                "source_cancellation_absent_after_retirement",
+                serde_json::Value::Null,
+            ),
+            (
+                "source_cancellation_absent_after_retirement",
+                serde_json::json!("true"),
+            ),
+            ("source_cancellation_settled", serde_json::json!(false)),
+            ("source_cancellation_settled", serde_json::json!(true)),
+            ("preparation_cancelled", serde_json::json!(true)),
+            ("prepared", serde_json::json!(false)),
+            ("execution_started", serde_json::json!(false)),
+            ("source_roots", serde_json::json!([])),
+        ] {
+            let mut contradictory = lease.clone();
+            contradictory.recovery.as_mut().unwrap()[field] = value.clone();
+            assert!(
+                !local_terminal_settlement_candidate(&contradictory),
+                "{field}={value}"
+            );
+        }
+        for exit in [None, Some(0), Some(102)] {
+            let mut contradictory = lease.clone();
+            contradictory.exit_code = exit;
+            assert!(
+                !local_terminal_settlement_candidate(&contradictory),
+                "lease exit {exit:?}"
+            );
+        }
+
+        let mut successful = lease.clone();
+        successful.recovery.as_mut().unwrap()["returned"] = serde_json::json!(0);
+        successful.recovery.as_mut().unwrap()["exit_code"] = serde_json::json!(0);
+        successful.exit_code = Some(0);
+        assert!(!local_terminal_settlement_candidate(&successful));
     }
 
     #[test]

@@ -1520,9 +1520,10 @@ pub(super) async fn locate_remote_source_authority_namespace(
 }
 
 /// Observe an optional namespace for explicit recovery of an already retired
-/// legacy lease. Confirmed absence grants no authority and must leave its
-/// journal unchanged; malformed or ambiguous evidence remains an error.
-/// Normal ownership recovery still uses the mandatory locator above.
+/// legacy lease. Confirmed absence is a strict read-only negative observation:
+/// it grants no authority, while the owning journal recovery layer may persist
+/// that exact fact. Malformed or ambiguous evidence remains an error. Normal
+/// ownership recovery still uses the mandatory locator above.
 pub(super) async fn discover_remote_source_authority_namespace(
     worker: &WorkerConfig,
     roots: &[String],

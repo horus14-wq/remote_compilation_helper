@@ -2804,7 +2804,7 @@ impl DurableLeaseWriter {
         if let Some(recovery) = lease.recovery.as_ref() {
             anyhow::ensure!(
                 recovery.get("retired").and_then(serde_json::Value::as_bool) == Some(true)
-                    && Self::cancellation_allows_retirement(recovery),
+                    && Self::cancellation_allows_retirement(&lease, recovery),
                 "previous remote source ownership is unresolved; recover this wrapper before another admission"
             );
         }
@@ -2829,7 +2829,7 @@ impl DurableLeaseWriter {
         if let Some(recovery) = lease.recovery.as_ref() {
             anyhow::ensure!(
                 recovery.get("retired").and_then(serde_json::Value::as_bool) == Some(true)
-                    && Self::cancellation_allows_retirement(recovery),
+                    && Self::cancellation_allows_retirement(&lease, recovery),
                 "remote source ownership is unresolved; run rch jobs recover {} before retrying",
                 lease.identity.local_wrapper_id
             );
@@ -2863,7 +2863,7 @@ impl DurableLeaseWriter {
         if let Some(recovery) = lease.recovery.as_ref() {
             anyhow::ensure!(
                 recovery.get("retired").and_then(serde_json::Value::as_bool) == Some(true)
-                    && Self::cancellation_allows_retirement(recovery),
+                    && Self::cancellation_allows_retirement(&lease, recovery),
                 "previous remote source ownership is unresolved; retry refused"
             );
         }
@@ -3091,28 +3091,74 @@ impl DurableLeaseWriter {
         self.publish_transition(&mut lease, next)
     }
 
-    fn cancellation_allows_retirement(recovery: &serde_json::Value) -> bool {
+    fn cancellation_allows_retirement(
+        lease: &DurableJobLease,
+        recovery: &serde_json::Value,
+    ) -> bool {
+        let cancellation_absent = match recovery.get("source_cancellation_absent_after_retirement")
+        {
+            None => false,
+            Some(serde_json::Value::Bool(absent)) => *absent,
+            _ => return false,
+        };
+        let returned = recovery
+            .get("returned")
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|exit| i32::try_from(exit).ok());
+        let settled_absent = matches!(
+            recovery.get("source_cancellation_settled"),
+            None | Some(serde_json::Value::Null)
+        );
+        let negative_proof = cancellation_absent
+            && settled_absent
+            && recovery
+                .get("preparation_cancelled")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false)
+            && recovery
+                .get("prepared")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            && recovery
+                .get("execution_started")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            && recovery.get("version").and_then(serde_json::Value::as_u64) == Some(2)
+            && recovery
+                .get("source_sync")
+                .is_none_or(serde_json::Value::is_null)
+            && returned.is_some_and(|exit| exit != 0)
+            && lease.exit_code == returned
+            && recovery.get("retired").and_then(serde_json::Value::as_bool) == Some(true)
+            && rch_common::job_identity::source_recovery_resources_retired(recovery)
+            && recovery
+                .get("source_roots")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|roots| !roots.is_empty());
+        if cancellation_absent && !negative_proof {
+            return false;
+        }
         match recovery.get("source_cancellation_settled") {
             Some(serde_json::Value::Bool(true)) => {
                 // A settlement receipt is valid only after the failed result
                 // and every cancellation resource were durably retired.
                 // Raw readmission/acknowledgement paths must enforce the
                 // same invariant as the typed recovery loader.
-                recovery
-                    .get("returned")
-                    .and_then(serde_json::Value::as_i64)
-                    .and_then(|exit| i32::try_from(exit).ok())
-                    .is_some_and(|exit| exit != 0)
+                returned.is_some_and(|exit| exit != 0)
                     && rch_common::job_identity::source_recovery_resources_retired(recovery)
             }
             None | Some(serde_json::Value::Null) => {
                 // Existing acknowledged journals remain readable, but a
                 // known legacy source cancellation cannot get a NEW ack or
-                // lose its current recovery authority through readmission.
-                recovery
-                    .get("preparation_cancelled")
-                    .and_then(serde_json::Value::as_bool)
-                    != Some(true)
+                // lose its current recovery authority through readmission. A
+                // true negative proof is valid only in the exact shape above;
+                // bare absence of every cancellation field keeps its legacy
+                // meaning and is not proof by itself.
+                negative_proof
+                    || recovery
+                        .get("preparation_cancelled")
+                        .and_then(serde_json::Value::as_bool)
+                        != Some(true)
                     || recovery
                         .get("source_roots")
                         .and_then(serde_json::Value::as_array)
@@ -3149,7 +3195,7 @@ impl DurableLeaseWriter {
         }
         if let Some(recovery) = lease.recovery.as_ref() {
             anyhow::ensure!(
-                Self::cancellation_allows_retirement(recovery),
+                Self::cancellation_allows_retirement(lease, recovery),
                 "worker source cancellation settlement is incomplete; terminal acknowledgement refused"
             );
             anyhow::ensure!(
@@ -8583,10 +8629,13 @@ mod source_cancellation_retirement_tests {
                 recipe["tree_retired"] = serde_json::json!(false);
             }
             let before = recipe.clone();
-            assert!(DurableLeaseWriter::cancellation_allows_retirement(&recipe));
-            let lease = lease(recipe);
-            DurableLeaseWriter::ensure_terminal_evidence(&lease, 137, None).unwrap();
-            assert_eq!(lease.recovery.as_ref(), Some(&before));
+            let settled_lease = lease(recipe);
+            assert!(DurableLeaseWriter::cancellation_allows_retirement(
+                &settled_lease,
+                settled_lease.recovery.as_ref().unwrap()
+            ));
+            DurableLeaseWriter::ensure_terminal_evidence(&settled_lease, 137, None).unwrap();
+            assert_eq!(settled_lease.recovery.as_ref(), Some(&before));
 
             let mut no_source = before;
             no_source["source_roots"] = serde_json::json!([]);
@@ -8594,8 +8643,10 @@ mod source_cancellation_retirement_tests {
                 .as_object_mut()
                 .unwrap()
                 .remove("sources_released");
+            let no_source_lease = lease(no_source);
             assert!(DurableLeaseWriter::cancellation_allows_retirement(
-                &no_source
+                &no_source_lease,
+                no_source_lease.recovery.as_ref().unwrap()
             ));
         }
     }
@@ -8625,17 +8676,107 @@ mod source_cancellation_retirement_tests {
             let mut recipe = settled_recipe();
             recipe[key] = value;
             let before = recipe.clone();
+            let lease = lease(recipe);
             assert!(
-                !DurableLeaseWriter::cancellation_allows_retirement(&recipe),
+                !DurableLeaseWriter::cancellation_allows_retirement(
+                    &lease,
+                    lease.recovery.as_ref().unwrap()
+                ),
                 "{key}"
             );
-            let lease = lease(recipe);
             assert!(
                 DurableLeaseWriter::ensure_terminal_evidence(&lease, 137, None).is_err(),
                 "{key}"
             );
             assert_eq!(lease.recovery.as_ref(), Some(&before));
         }
+    }
+
+    #[test]
+    fn exact_negative_cancellation_proof_allows_only_failed_fully_retired_delivery() {
+        let mut valid = settled_recipe();
+        valid["version"] = serde_json::json!(2);
+        valid["preparation_cancelled"] = serde_json::json!(false);
+        valid["prepared"] = serde_json::json!(true);
+        valid["execution_started"] = serde_json::json!(true);
+        valid["source_cancellation_settled"] = serde_json::Value::Null;
+        valid["source_cancellation_absent_after_retirement"] = serde_json::json!(true);
+        let valid_lease = lease(valid.clone());
+        assert!(DurableLeaseWriter::cancellation_allows_retirement(
+            &valid_lease,
+            valid_lease.recovery.as_ref().unwrap()
+        ));
+        DurableLeaseWriter::ensure_terminal_evidence(&valid_lease, 137, None).unwrap();
+
+        for (case, key, value) in [
+            (
+                "positive-contradiction",
+                "source_cancellation_settled",
+                serde_json::json!(true),
+            ),
+            (
+                "pending-contradiction",
+                "source_cancellation_settled",
+                serde_json::json!(false),
+            ),
+            (
+                "preparation-contradiction",
+                "preparation_cancelled",
+                serde_json::json!(true),
+            ),
+            ("unprepared", "prepared", serde_json::json!(false)),
+            (
+                "execution-not-started",
+                "execution_started",
+                serde_json::json!(false),
+            ),
+            (
+                "malformed-proof",
+                "source_cancellation_absent_after_retirement",
+                serde_json::json!("true"),
+            ),
+            (
+                "null-proof",
+                "source_cancellation_absent_after_retirement",
+                serde_json::Value::Null,
+            ),
+            ("zero-return", "returned", serde_json::json!(0)),
+            ("missing-return", "returned", serde_json::Value::Null),
+            ("unreleased", "sources_released", serde_json::json!(false)),
+            ("not-retired", "retired", serde_json::json!(false)),
+            ("empty-source", "source_roots", serde_json::json!([])),
+            ("wrong-version", "version", serde_json::json!(3)),
+            (
+                "source-sync",
+                "source_sync",
+                serde_json::json!({"uploads_complete": true}),
+            ),
+        ] {
+            let mut recipe = valid.clone();
+            recipe[key] = value;
+            let before = recipe.clone();
+            let lease = lease(recipe);
+            assert!(
+                !DurableLeaseWriter::cancellation_allows_retirement(
+                    &lease,
+                    lease.recovery.as_ref().unwrap()
+                ),
+                "{case}"
+            );
+            assert!(
+                DurableLeaseWriter::ensure_terminal_evidence(&lease, 137, None).is_err(),
+                "{case}"
+            );
+            assert_eq!(lease.recovery.as_ref(), Some(&before), "{case}");
+        }
+
+        let mut mismatched = valid;
+        mismatched["returned"] = serde_json::json!(101);
+        let mismatched_lease = lease(mismatched);
+        assert!(!DurableLeaseWriter::cancellation_allows_retirement(
+            &mismatched_lease,
+            mismatched_lease.recovery.as_ref().unwrap()
+        ));
     }
 
     #[cfg(unix)]

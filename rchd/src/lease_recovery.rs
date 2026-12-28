@@ -11,7 +11,9 @@
 //! Source retirement can precede the daemon handoff: those unacknowledged
 //! journals still need recovery, even though no worker filesystem work remains.
 //! Older acknowledged cancellations also remain candidates until their exact
-//! worker-side cancellation state has been reconciled (#111).
+//! worker-side cancellation state has been reconciled (#111). Legacy failed
+//! deliveries with no cancellation fact get a read-only discovery pass that
+//! can persist either the outstanding obligation or its strict absence.
 
 #[cfg(test)]
 use crate::api::is_process_alive;
@@ -229,6 +231,54 @@ fn terminal_cancellation_unsettled(lease: &DurableJobLease) -> bool {
         && retired_delivery(lease).is_some_and(|exit| exit != 0 && lease.exit_code == Some(exit))
 }
 
+/// A fully acknowledged legacy failure with no cancellation fact at all is
+/// still recoverable once: exact worker discovery can either find the old
+/// obligation or persist its strict post-retirement absence. Anything already
+/// positive, negative, malformed, or preparation-cancelled follows the existing
+/// pending/error paths instead of being reinterpreted here.
+fn terminal_cancellation_absence_unproven(lease: &DurableJobLease) -> bool {
+    if !lease.terminal_acknowledged
+        || lease.state != rch_common::job_identity::JobLifecycleState::Finished
+        || !retired_delivery(lease).is_some_and(|exit| exit != 0 && lease.exit_code == Some(exit))
+    {
+        return false;
+    }
+    let Some(recipe) = lease.recovery.as_ref() else {
+        return false;
+    };
+    recipe.get("version").and_then(serde_json::Value::as_u64) == Some(2)
+        && recipe
+            .get("source_sync")
+            .is_none_or(serde_json::Value::is_null)
+        && recipe.get("prepared").and_then(serde_json::Value::as_bool) == Some(true)
+        && recipe
+            .get("execution_started")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        && recipe
+            .get("preparation_cancelled")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+        && match recipe.get("source_authority_namespace") {
+            None | Some(serde_json::Value::Null) => true,
+            Some(serde_json::Value::String(namespace)) => {
+                matches!(namespace.as_str(), "current" | "legacy")
+            }
+            _ => false,
+        }
+        && matches!(
+            recipe.get("source_cancellation_settled"),
+            None | Some(serde_json::Value::Null)
+        )
+        && recipe
+            .get("source_cancellation_absent_after_retirement")
+            .is_none()
+        && recipe
+            .get("source_roots")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|roots| !roots.is_empty())
+}
+
 /// Matches rchd's stuck-build hard cap (`should_remediate`) and the client's
 /// `DAEMON_ABSENCE_MIN_AGE_MS` threshold (bd-ey7fr).
 const DAEMON_ABSENCE_MIN_AGE_MS: u64 = 24 * 60 * 60 * 1000;
@@ -353,6 +403,18 @@ fn verify_recovery_completion(
             }
             None => return Err("recovery command left malformed cancellation evidence".into()),
         }
+        let cancellation_absent = match recipe.get("source_cancellation_absent_after_retirement") {
+            None => false,
+            Some(serde_json::Value::Bool(absent)) => *absent,
+            _ => {
+                return Err("recovery command left malformed cancellation absence evidence".into());
+            }
+        };
+        if cancellation_absent && !local_terminal_settlement_candidate(after) {
+            return Err(
+                "recovery command left unproven terminal cancellation absence evidence".into(),
+            );
+        }
         if recipe["source_cancellation_settled"].as_bool() == Some(true) {
             if !retired_delivery(after).is_some_and(|exit| exit != 0) {
                 return Err(
@@ -405,6 +467,56 @@ fn verify_recovery_completion(
         {
             return Err(
                 "terminal cancellation exited without exact worker settlement evidence".into(),
+            );
+        }
+        return Ok(());
+    }
+    if terminal_cancellation_absence_unproven(before) {
+        // This lease already completed both delivery and daemon accounting.
+        // The recovery operation may add exactly one closure fact (positive or
+        // negative) and, for a positive discovery, bind its namespace. It must
+        // not reopen accounting or rewrite any historical custody evidence.
+        let Some(before_recipe) = before.recovery.as_ref() else {
+            return Err("terminal cancellation absence lost its recovery recipe".into());
+        };
+        let Some(after_recipe) = after.recovery.as_ref() else {
+            return Err("terminal cancellation absence lost its recovery recipe".into());
+        };
+        let mut original = before_recipe.clone();
+        let mut recovered = after_recipe.clone();
+        for key in [
+            "source_authority_namespace",
+            "source_cancellation_settled",
+            "source_cancellation_absent_after_retirement",
+        ] {
+            if let Some(object) = original.as_object_mut() {
+                object.remove(key);
+            }
+            if let Some(object) = recovered.as_object_mut() {
+                object.remove(key);
+            }
+        }
+        let negative_after = match after_recipe.get("source_cancellation_absent_after_retirement") {
+            None => false,
+            Some(serde_json::Value::Bool(true)) => true,
+            _ => {
+                return Err("terminal cancellation absence proof is false or malformed".into());
+            }
+        };
+        if original != recovered
+            || (negative_after
+                && (before_recipe.get("source_authority_namespace")
+                    != after_recipe.get("source_authority_namespace")
+                    || before_recipe.get("source_cancellation_settled")
+                        != after_recipe.get("source_cancellation_settled")))
+            || !after.terminal_acknowledged
+            || after.state != before.state
+            || after.exit_code != before.exit_code
+            || retired_delivery(after) != before.exit_code
+            || !local_terminal_settlement_candidate(after)
+        {
+            return Err(
+                "terminal cancellation absence exited without exact closure evidence".into(),
             );
         }
         return Ok(());
@@ -482,14 +594,19 @@ struct RecoveryCandidate {
     /// Exact terminal history observed during selection, never mutation
     /// authority. A fresh local daemon query must still confirm completion.
     terminal_exit: Option<i32>,
+    /// True only for optional closure of an already acknowledged legacy
+    /// failure. Live ownership and pending daemon/cancellation work sort first.
+    terminal_absence_proof: bool,
 }
 
-/// Only dead source owners, pending daemon handoffs, or acknowledged
-/// cancellations lacking worker settlement enter the queue. Unreadable or
-/// noncanonical journals are not execution authority; the separate restart
-/// scan retains its fail-closed treatment of bad evidence. This inventory stays
-/// read-only so the single maintenance/admission scanner remains the only
-/// retention writer and cannot archive a pair underneath another scan.
+/// Only dead source owners, pending daemon handoffs, acknowledged
+/// cancellations lacking worker settlement, or acknowledged legacy failures
+/// whose terminal cancellation absence was never proven enter the queue.
+/// Unreadable or noncanonical journals are not execution authority; the
+/// separate restart scan retains its fail-closed treatment of bad evidence.
+/// This inventory stays read-only so the single maintenance/admission scanner
+/// remains the only retention writer and cannot archive a pair underneath
+/// another scan.
 fn recoverable_candidates(
     lease_dir: &Path,
     now_unix_ms: u64,
@@ -513,7 +630,9 @@ fn recoverable_candidates(
         .filter_map(|lease| {
             let terminal_exit =
                 history.and_then(|history| completed_without_recovery(&lease, history));
+            let terminal_absence_proof = terminal_cancellation_absence_unproven(&lease);
             let unfinished = terminal_cancellation_unsettled(&lease)
+                || terminal_absence_proof
                 || (!lease.terminal_acknowledged
                     && (lease_owns_unretired_source(&lease)
                         || retired_delivery(&lease).is_some()
@@ -525,24 +644,30 @@ fn recoverable_candidates(
             // (GH #134). Recovery still claims the journal's exclusive gate
             // and confirms exact worker/daemon receipts before releasing any
             // source fence; merely scheduling it changes no durable evidence.
-            (unfinished && presence(&lease) == OwnerPresence::Absent)
-                .then_some((lease, terminal_exit))
+            (unfinished && presence(&lease) == OwnerPresence::Absent).then_some((
+                lease,
+                terminal_exit,
+                terminal_absence_proof,
+            ))
         })
-        .filter_map(|(lease, terminal_exit)| {
+        .filter_map(|(lease, terminal_exit, terminal_absence_proof)| {
             Some(RecoveryCandidate {
                 wrapper_id: lease.identity.local_wrapper_id,
                 build_id: lease.identity.remote_build_id.filter(|id| *id > 0)?,
                 worker_id: lease.worker_id.filter(|id| !id.is_empty())?,
                 heartbeat_unix_ms: lease.heartbeat_unix_ms,
                 terminal_exit,
+                terminal_absence_proof,
             })
         })
         .collect();
-    // Prioritize the oldest abandoned ownership; UUID ordering is only a
-    // deterministic tie-break, not a priority that can starve old recoveries.
+    // Optional negative-proof closure must not starve interrupted ownership or
+    // daemon accounting. Within each class the oldest journal goes first; UUID
+    // ordering is only a deterministic tie-break.
     candidates.sort_by(|left, right| {
-        left.heartbeat_unix_ms
-            .cmp(&right.heartbeat_unix_ms)
+        left.terminal_absence_proof
+            .cmp(&right.terminal_absence_proof)
+            .then_with(|| left.heartbeat_unix_ms.cmp(&right.heartbeat_unix_ms))
             .then_with(|| left.wrapper_id.cmp(&right.wrapper_id))
     });
     candidates
@@ -607,7 +732,12 @@ impl RecoveryQueue {
         // unattempted and least-recently attempted leases the next turn rather
         // than letting the oldest four consume every scan indefinitely.
         // Stable sorting preserves journal age order for equal priorities.
-        candidates.sort_by_key(|candidate| self.last_started.get(&candidate.wrapper_id).copied());
+        candidates.sort_by_key(|candidate| {
+            (
+                candidate.terminal_absence_proof,
+                self.last_started.get(&candidate.wrapper_id).copied(),
+            )
+        });
         self.pending = candidates.into();
         self.starts_remaining = MAX_RECOVERIES_PER_CYCLE;
     }
@@ -1537,6 +1667,7 @@ mod tests {
             worker_id: worker.to_owned(),
             heartbeat_unix_ms: 0,
             terminal_exit: None,
+            terminal_absence_proof: false,
         }
     }
 
@@ -3878,6 +4009,17 @@ mod tests {
         queue.next_completed().await.unwrap().1.unwrap();
     }
 
+    #[test]
+    fn absence_closure_sorts_after_urgent_recovery_in_queue_refresh() {
+        let mut optional = candidate("optional", "worker");
+        optional.terminal_absence_proof = true;
+        let urgent = candidate("urgent", "worker");
+        let mut queue = RecoveryQueue::default();
+        queue.refresh(vec![optional, urgent]);
+        assert_eq!(queue.pending[0].wrapper_id, "urgent");
+        assert_eq!(queue.pending[1].wrapper_id, "optional");
+    }
+
     #[tokio::test]
     async fn fast_recoveries_do_not_bypass_the_per_scan_start_budget() {
         let candidates: Vec<_> = (0..6)
@@ -4653,6 +4795,15 @@ mod tests {
         before
     }
 
+    fn unproven_cancellation_absence_lease(stale: u64, pid: u32) -> DurableJobLease {
+        let mut lease = terminal_cancellation_lease(stale, pid);
+        let recipe = lease.recovery.as_mut().unwrap();
+        recipe["prepared"] = serde_json::json!(true);
+        recipe["execution_started"] = serde_json::json!(true);
+        recipe["preparation_cancelled"] = serde_json::json!(false);
+        lease
+    }
+
     #[test]
     fn acknowledged_cancellations_are_recovered_after_restart_until_worker_settlement() {
         let dir = tempfile::Builder::new()
@@ -4713,6 +4864,158 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn acknowledged_legacy_failures_are_recovered_for_cancellation_absence_proof() {
+        let now = 100 * 60 * 60 * 1000;
+        let stale = now - 60 * 60 * 1000;
+        let before = unproven_cancellation_absence_lease(stale, 11);
+        assert!(terminal_cancellation_absence_unproven(&before));
+        assert!(verify_recovery_completion(&before, &before).is_err());
+
+        let mut negative = before.clone();
+        negative.recovery.as_mut().unwrap()["source_cancellation_absent_after_retirement"] =
+            serde_json::json!(true);
+        verify_recovery_completion(&before, &negative).unwrap();
+        assert!(!terminal_cancellation_absence_unproven(&negative));
+        assert!(local_terminal_settlement_candidate(&negative));
+
+        let mut positive = before.clone();
+        positive.recovery.as_mut().unwrap()["source_cancellation_settled"] =
+            serde_json::json!(true);
+        positive.recovery.as_mut().unwrap()["source_authority_namespace"] =
+            serde_json::json!("current");
+        verify_recovery_completion(&before, &positive).unwrap();
+        assert!(!terminal_cancellation_absence_unproven(&positive));
+        assert!(local_terminal_settlement_candidate(&positive));
+        for value in [serde_json::json!(false), serde_json::Value::Null] {
+            let mut malformed = positive.clone();
+            malformed.recovery.as_mut().unwrap()["source_cancellation_absent_after_retirement"] =
+                value;
+            assert!(verify_recovery_completion(&before, &malformed).is_err());
+        }
+
+        for (case, field, value) in [
+            (
+                "future-custody",
+                "future_custody",
+                serde_json::json!({"changed": true}),
+            ),
+            (
+                "daemon-accounting",
+                "daemon_exit_code",
+                serde_json::json!(1),
+            ),
+            (
+                "unreleased-source",
+                "sources_released",
+                serde_json::json!(false),
+            ),
+            (
+                "negative-namespace",
+                "source_authority_namespace",
+                serde_json::json!("current"),
+            ),
+            (
+                "negative-null-namespace",
+                "source_authority_namespace",
+                serde_json::Value::Null,
+            ),
+            (
+                "negative-null-settled",
+                "source_cancellation_settled",
+                serde_json::Value::Null,
+            ),
+        ] {
+            let mut changed = negative.clone();
+            changed.recovery.as_mut().unwrap()[field] = value;
+            assert!(
+                verify_recovery_completion(&before, &changed).is_err(),
+                "{case}"
+            );
+        }
+        let mut contradictory = negative.clone();
+        contradictory.recovery.as_mut().unwrap()["preparation_cancelled"] = serde_json::json!(true);
+        assert!(verify_recovery_completion(&before, &contradictory).is_err());
+
+        for (case, mutate) in [
+            ("positive", "settled-true"),
+            ("pending", "settled-false"),
+            ("negative", "negative-true"),
+            ("negative-false", "negative-false"),
+            ("preparation", "preparation"),
+            ("empty-source", "empty-source"),
+            ("missing-prepared", "missing-prepared"),
+            ("unprepared", "unprepared"),
+            ("execution-not-started", "execution-not-started"),
+            ("malformed-namespace", "malformed-namespace"),
+        ] {
+            let mut changed = before.clone();
+            let recipe = changed.recovery.as_mut().unwrap();
+            match mutate {
+                "settled-true" => recipe["source_cancellation_settled"] = serde_json::json!(true),
+                "settled-false" => recipe["source_cancellation_settled"] = serde_json::json!(false),
+                "negative-true" => {
+                    recipe["source_cancellation_absent_after_retirement"] = serde_json::json!(true)
+                }
+                "negative-false" => {
+                    recipe["source_cancellation_absent_after_retirement"] = serde_json::json!(false)
+                }
+                "preparation" => recipe["preparation_cancelled"] = serde_json::json!(true),
+                "empty-source" => recipe["source_roots"] = serde_json::json!([]),
+                "missing-prepared" => {
+                    recipe.as_object_mut().unwrap().remove("prepared");
+                }
+                "unprepared" => recipe["prepared"] = serde_json::json!(false),
+                "execution-not-started" => recipe["execution_started"] = serde_json::json!(false),
+                "malformed-namespace" => {
+                    recipe["source_authority_namespace"] = serde_json::json!("invalid")
+                }
+                _ => unreachable!(),
+            }
+            assert!(!terminal_cancellation_absence_unproven(&changed), "{case}");
+        }
+
+        let dir = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let absent = unproven_cancellation_absence_lease(stale, 11);
+        let live = unproven_cancellation_absence_lease(stale, 22);
+        let unknown = unproven_cancellation_absence_lease(stale, 33);
+        let urgent = handoff_lease(now, 11, 102);
+        for candidate in [&absent, &live, &unknown, &urgent] {
+            std::fs::write(
+                dir.path()
+                    .join(format!("{}.json", candidate.identity.local_wrapper_id)),
+                serde_json::to_vec(candidate).unwrap(),
+            )
+            .unwrap();
+        }
+        let candidates = recoverable_candidates(
+            dir.path(),
+            now,
+            |lease| match lease.wrapper_pid {
+                22 => OwnerPresence::Live,
+                33 => OwnerPresence::Unknown,
+                _ => OwnerPresence::Absent,
+            },
+            None,
+        );
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.wrapper_id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                urgent.identity.local_wrapper_id.as_str(),
+                absent.identity.local_wrapper_id.as_str(),
+            ],
+            "optional absence closure must not starve unacknowledged recovery"
+        );
+        assert!(!candidates[0].terminal_absence_proof);
+        assert!(candidates[1].terminal_absence_proof);
     }
 
     #[test]
@@ -4825,6 +5128,18 @@ mod tests {
             ("source_cancellation_settled", serde_json::json!(false)),
             ("source_cancellation_settled", serde_json::json!("true")),
             ("source_cancellation_settled", serde_json::json!(0)),
+            (
+                "source_cancellation_absent_after_retirement",
+                serde_json::json!(true),
+            ),
+            (
+                "source_cancellation_absent_after_retirement",
+                serde_json::json!("true"),
+            ),
+            (
+                "source_cancellation_absent_after_retirement",
+                serde_json::Value::Null,
+            ),
             ("preparation_cancelled", serde_json::json!(true)),
             ("preparation_cancelled", serde_json::Value::Null),
             ("preparation_cancelled", serde_json::json!("false")),

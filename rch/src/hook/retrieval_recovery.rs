@@ -45,6 +45,16 @@ pub(in crate::hook) mod recovery_owner;
 #[path = "result_recovery.rs"]
 mod result_recovery;
 
+/// Terminal worker cancellation evidence observed for a fully retired legacy
+/// delivery. `Unproven` means the worker answered but still holds exact
+/// non-cancellation evidence that cannot authorize archive retention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalSourceCancellationObservation {
+    Present(SourceAuthorityNamespace),
+    AbsentAfterRetirement,
+    Unproven,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct RecoveryRecipe {
     version: u32,
@@ -160,6 +170,13 @@ pub(crate) struct RecoveryRecipe {
     /// preparation cancellations, which still need that reconciliation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_cancellation_settled: Option<bool>,
+    /// A strict post-retirement worker inventory found no cancellation intent
+    /// for this exact identity in either source-authority namespace. This is
+    /// negative evidence only after complete retirement; it grants no source
+    /// access and never applies to a preparation cancellation already recorded
+    /// in the journal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    source_cancellation_absent_after_retirement: bool,
     #[serde(default)]
     sources_released: bool,
     #[serde(default)]
@@ -634,6 +651,7 @@ impl RecoveryRecipe {
             self.version == 3
                 && self.source_authority_namespace == Some(SourceAuthorityNamespace::Current)
                 && !WorkerPlatform::from_worker(&self.worker).is_windows()
+                && !self.source_cancellation_absent_after_retirement
                 && !self.prepared
                 && !self.execution_started
                 && self.exit_code.is_none()
@@ -2042,6 +2060,7 @@ impl RecoverySession {
             execution_started: false,
             preparation_cancelled: false,
             source_cancellation_settled: None,
+            source_cancellation_absent_after_retirement: false,
             sources_released: false,
             tree_retired: false,
             pair_released: false,
@@ -2396,6 +2415,7 @@ impl RecoverySession {
             execution_started: false,
             preparation_cancelled: false,
             source_cancellation_settled: None,
+            source_cancellation_absent_after_retirement: false,
             sources_released: false,
             tree_retired: false,
             pair_released: false,
@@ -4594,6 +4614,7 @@ impl RecoverySession {
 
     async fn reconcile_source_cancellation(&mut self) -> anyhow::Result<()> {
         if self.recipe.source_cancellation_settled == Some(true)
+            || self.recipe.source_cancellation_absent_after_retirement
             || (!self.recipe.preparation_cancelled
                 && self.recipe.source_cancellation_settled.is_none())
         {
@@ -4622,32 +4643,45 @@ impl RecoverySession {
     /// after the original journal proves complete retirement. This includes
     /// the crash frontier before daemon acknowledgement: an acknowledgement
     /// is not worker retirement evidence and must not hide this obligation.
-    /// This path never grants source access or reopens a source/pair tree.
+    /// A strict negative observation is durable progress too, but active or
+    /// pending non-cancellation evidence remains merely unproven. This path
+    /// never grants source access or reopens a source/pair tree.
     async fn discover_terminal_source_cancellation(&mut self) -> anyhow::Result<()> {
         self.discover_terminal_source_cancellation_with(
             async |worker, roots, identity, recorded_namespace| {
-                let namespace = match recorded_namespace {
-                    Some(namespace) => namespace,
-                    None => {
-                        let Some(namespace) =
-                            super::super::ssh::discover_remote_source_authority_namespace(
-                                worker, roots, identity,
-                            )
-                            .await?
-                        else {
-                            return Ok(None);
-                        };
-                        namespace
-                    }
+                // Negative evidence must cover both namespaces, even when an
+                // older journal already recorded one. Mere absence of a
+                // cancellation tombstone is not enough while active or pending
+                // source evidence remains: exact release, or strict absence of
+                // all identity evidence, is the negative terminal proof.
+                let discovered = super::super::ssh::discover_remote_source_authority_namespace(
+                    worker, roots, identity,
+                )
+                .await?;
+                let Some(namespace) = discovered else {
+                    return Ok(TerminalSourceCancellationObservation::AbsentAfterRetirement);
                 };
+                if let Some(recorded) = recorded_namespace {
+                    anyhow::ensure!(
+                        recorded == namespace,
+                        "terminal cancellation discovery changed the source namespace"
+                    );
+                }
                 if super::super::ssh::remote_source_intent_has_cancellation(
                     worker, roots, identity, namespace,
                 )
                 .await?
                 {
-                    Ok(Some(namespace))
+                    return Ok(TerminalSourceCancellationObservation::Present(namespace));
+                }
+                if super::super::ssh::remote_source_authority_was_released(
+                    worker, roots, identity, namespace,
+                )
+                .await?
+                {
+                    Ok(TerminalSourceCancellationObservation::AbsentAfterRetirement)
                 } else {
-                    Ok(None)
+                    Ok(TerminalSourceCancellationObservation::Unproven)
                 }
             },
         )
@@ -4662,10 +4696,13 @@ impl RecoverySession {
             &[String],
             &str,
             Option<SourceAuthorityNamespace>,
-        ) -> anyhow::Result<Option<SourceAuthorityNamespace>>,
+        ) -> anyhow::Result<TerminalSourceCancellationObservation>,
     ) -> anyhow::Result<bool> {
         if self.recipe.preparation_cancelled
             || self.recipe.source_cancellation_settled.is_some()
+            || self.recipe.source_cancellation_absent_after_retirement
+            || self.recipe.version != 2
+            || self.recipe.source_sync.is_some()
             || self.recipe.source_roots.is_empty()
             || self.recipe.returned == Some(0)
         {
@@ -4697,7 +4734,7 @@ impl RecoverySession {
             &self.recipe.identity,
         )?;
         self.validate_cancellation_pair()?;
-        let namespace = observe(
+        let observation = observe(
             &self.recipe.worker,
             &self.recipe.source_roots,
             &self.recipe.identity,
@@ -4709,8 +4746,37 @@ impl RecoverySession {
             self.writer.snapshot() == before,
             "journal changed during terminal cancellation discovery; evidence retained"
         );
-        let Some(namespace) = namespace else {
-            return Ok(false);
+        let mut recovery = before
+            .recovery
+            .context("terminal recovery recipe disappeared")?;
+        let object = recovery
+            .as_object_mut()
+            .context("terminal recovery recipe is not an object")?;
+        let namespace = match observation {
+            TerminalSourceCancellationObservation::Unproven => {
+                anyhow::bail!(
+                    "terminal cancellation evidence remains active or unreleased; proof retained"
+                )
+            }
+            TerminalSourceCancellationObservation::AbsentAfterRetirement => {
+                // The worker inventory drained activity, inspected both exact
+                // namespaces, and proved either exact release or absence of
+                // all identity evidence. Preserve historical spelling and
+                // unknown custody fields. This fact grants no source access
+                // and is not a positive settlement.
+                anyhow::ensure!(
+                    self.recipe.prepared && self.recipe.execution_started,
+                    "terminal cancellation absence lacks exact executed failure evidence"
+                );
+                object.insert(
+                    "source_cancellation_absent_after_retirement".into(),
+                    serde_json::json!(true),
+                );
+                self.writer.set_recovery(recovery)?;
+                self.recipe.source_cancellation_absent_after_retirement = true;
+                return Ok(true);
+            }
+            TerminalSourceCancellationObservation::Present(namespace) => namespace,
         };
         anyhow::ensure!(
             self.recipe
@@ -4718,16 +4784,10 @@ impl RecoverySession {
                 .is_none_or(|recorded| recorded == namespace),
             "terminal cancellation discovery changed the source namespace"
         );
-        // An absent observation writes nothing. A positive observation adds
-        // only the namespace and outstanding obligation, preserving historical
-        // spelling and unknown custody fields. Settlement remains a separate,
-        // activity-drained worker acknowledgement, including after restart.
-        let mut recovery = before
-            .recovery
-            .context("terminal recovery recipe disappeared")?;
-        let object = recovery
-            .as_object_mut()
-            .context("terminal recovery recipe is not an object")?;
+        // A positive observation adds only the namespace and outstanding
+        // obligation, preserving historical spelling and unknown custody
+        // fields. Settlement remains a separate, activity-drained worker
+        // acknowledgement, including after restart.
         object.insert(
             "source_authority_namespace".into(),
             serde_json::to_value(namespace)?,
@@ -4747,6 +4807,7 @@ impl RecoverySession {
         mut settle: impl AsyncFnMut(&WorkerConfig, &[String], &str) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         if self.recipe.source_cancellation_settled == Some(true)
+            || self.recipe.source_cancellation_absent_after_retirement
             || (!self.recipe.preparation_cancelled
                 && self.recipe.source_cancellation_settled.is_none())
         {
@@ -5436,6 +5497,21 @@ fn load_recipe(writer: &DurableLeaseWriter) -> anyhow::Result<RecoveryRecipe> {
         recipe.source_cancellation_settled != Some(true)
             || (recipe.returned.is_some_and(|exit| exit != 0) && recipe.source_resources_retired()),
         "source cancellation settlement contradicts failed delivery or resource retirement evidence"
+    );
+    anyhow::ensure!(
+        !recipe.source_cancellation_absent_after_retirement
+            || (recipe.version == 2
+                && recipe.source_sync.is_none()
+                && !recipe.preparation_cancelled
+                && recipe.prepared
+                && recipe.execution_started
+                && recipe.source_cancellation_settled.is_none()
+                && !recipe.source_roots.is_empty()
+                && recipe.returned.is_some_and(|exit| exit != 0)
+                && lease.exit_code == recipe.returned
+                && recipe.retired
+                && recipe.source_resources_retired()),
+        "terminal cancellation absence contradicts exact failed delivery or complete retirement evidence"
     );
     validate_retained_source_intent(
         &recipe.source_roots,
@@ -7471,7 +7547,7 @@ mod tests {
                                     assert_eq!(namespace, recorded);
                                     assert!(recovery_owner::claim(&writer).await.is_err());
                                     events.borrow_mut().push("discover");
-                                    Ok(Some(selected))
+                                    Ok(TerminalSourceCancellationObservation::Present(selected))
                                 },
                             )
                             .await?;
@@ -7580,7 +7656,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn retired_failed_recovery_preserves_absence_and_unconfirmed_discovery() {
+    async fn retired_failed_recovery_proves_absence_and_preserves_unconfirmed_discovery() {
         let _guard = test_guard!();
         for unconfirmed in [false, true] {
             let (_directory, writer) =
@@ -7596,7 +7672,12 @@ mod tests {
                         "uncertain discovery must retain recovery scheduling"
                     );
                     daemon_calls.set(daemon_calls.get() + 1);
-                    assert_eq!(owned.snapshot().recovery.as_ref(), Some(&original));
+                    let mut expected_recovery = original.clone();
+                    expected_recovery.as_object_mut().unwrap().insert(
+                        "source_cancellation_absent_after_retirement".into(),
+                        serde_json::json!(true),
+                    );
+                    assert_eq!(owned.snapshot().recovery.as_ref(), Some(&expected_recovery));
                     Ok(format!(
                         "HTTP/1.1 200 OK\r\n\r\n{}",
                         serde_json::json!({
@@ -7612,10 +7693,17 @@ mod tests {
                             if unconfirmed {
                                 anyhow::bail!("worker cancellation evidence is incomplete");
                             }
-                            Ok(None)
+                            Ok(TerminalSourceCancellationObservation::AbsentAfterRetirement)
                         })
                         .await?;
-                    assert_eq!(owned.snapshot().recovery.as_ref(), Some(&original));
+                    let mut after_discovery = original.clone();
+                    if !unconfirmed {
+                        after_discovery.as_object_mut().unwrap().insert(
+                            "source_cancellation_absent_after_retirement".into(),
+                            serde_json::json!(true),
+                        );
+                    }
+                    assert_eq!(owned.snapshot().recovery.as_ref(), Some(&after_discovery));
                     session
                         .reconcile_source_cancellation_with(async |_, _, _| {
                             panic!("absent cancellation evidence grants no settlement authority")
@@ -7633,6 +7721,7 @@ mod tests {
                 assert_eq!(result.unwrap(), EXIT_BUILD_ERROR);
                 assert_eq!(daemon_calls.get(), 1);
                 assert!(owned.snapshot().terminal_acknowledged);
+                expected["source_cancellation_absent_after_retirement"] = serde_json::json!(true);
                 expected["daemon_exit_code"] = serde_json::json!(1);
             }
             assert_eq!(owned.snapshot().recovery.unwrap(), expected);
@@ -7722,7 +7811,7 @@ mod tests {
                                 assert_eq!(namespace, recorded);
                                 assert!(recovery_owner::claim(&writer).await.is_err());
                                 assert_eq!(owned.snapshot(), original);
-                                Ok(Some(selected))
+                                Ok(TerminalSourceCancellationObservation::Present(selected))
                             },
                         )
                         .await
@@ -7793,14 +7882,50 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn terminal_legacy_cancellation_discovery_preserves_absent_and_unconfirmed_evidence() {
+    async fn terminal_negative_cancellation_proof_requires_exact_executed_failure() {
+        let _guard = test_guard!();
+        for mutate in ["unprepared", "execution-not-started"] {
+            let (_directory, writer) = terminal_legacy_cancellation_fixture(None, true);
+            let mut recipe = load_recipe(&writer).unwrap();
+            match mutate {
+                "unprepared" => recipe.prepared = false,
+                "execution-not-started" => recipe.execution_started = false,
+                _ => unreachable!(),
+            }
+            writer
+                .set_recovery(serde_json::to_value(recipe).unwrap())
+                .unwrap();
+            let owned = recovery_owner::claim(&writer).await.unwrap();
+            let mut session = RecoverySession {
+                recipe: load_recipe(&owned).unwrap(),
+                writer: owned.clone(),
+            };
+            let before = std::fs::read(&writer.path).unwrap();
+            assert!(
+                session
+                    .discover_terminal_source_cancellation_with(async |_, _, _, _| {
+                        Ok(TerminalSourceCancellationObservation::AbsentAfterRetirement)
+                    })
+                    .await
+                    .is_err(),
+                "{mutate}"
+            );
+            assert_eq!(std::fs::read(&writer.path).unwrap(), before, "{mutate}");
+            assert!(!session.recipe.source_cancellation_absent_after_retirement);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_legacy_cancellation_discovery_persists_strict_absence_and_preserves_uncertainty()
+     {
         let _guard = test_guard!();
         for recorded in [
             None,
             Some(SourceAuthorityNamespace::Current),
             Some(SourceAuthorityNamespace::Legacy),
         ] {
-            for unconfirmed in [false, true] {
+            for outcome in ["negative", "unconfirmed", "unproven"] {
                 let (_directory, writer) = terminal_legacy_cancellation_fixture(recorded, true);
                 let owned = recovery_owner::claim(&writer).await.unwrap();
                 let mut session = RecoverySession {
@@ -7811,18 +7936,53 @@ mod tests {
                 let result = session
                     .discover_terminal_source_cancellation_with(async |_, _, _, namespace| {
                         assert_eq!(namespace, recorded);
-                        if unconfirmed {
-                            anyhow::bail!("worker cancellation evidence is conflicting")
+                        match outcome {
+                            "negative" => {
+                                Ok(TerminalSourceCancellationObservation::AbsentAfterRetirement)
+                            }
+                            "unconfirmed" => {
+                                anyhow::bail!("worker cancellation evidence is conflicting")
+                            }
+                            "unproven" => Ok(TerminalSourceCancellationObservation::Unproven),
+                            _ => unreachable!(),
                         }
-                        Ok(None)
                     })
                     .await;
-                if unconfirmed {
-                    assert!(result.is_err());
-                } else {
-                    assert!(!result.unwrap());
+                match outcome {
+                    "negative" => {
+                        assert!(result.unwrap());
+                        let mut expected: serde_json::Value =
+                            serde_json::from_slice(&before).unwrap();
+                        expected
+                            .get_mut("recovery")
+                            .and_then(serde_json::Value::as_object_mut)
+                            .unwrap()
+                            .insert(
+                                "source_cancellation_absent_after_retirement".into(),
+                                serde_json::json!(true),
+                            );
+                        let actual: serde_json::Value =
+                            serde_json::from_slice(&std::fs::read(&writer.path).unwrap()).unwrap();
+                        assert_eq!(actual, expected);
+                        assert!(session.recipe.source_cancellation_absent_after_retirement);
+                        assert!(
+                            load_recipe(&owned)
+                                .unwrap()
+                                .source_cancellation_absent_after_retirement
+                        );
+                    }
+                    "unconfirmed" => {
+                        assert!(result.is_err());
+                        assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+                        assert!(!session.recipe.source_cancellation_absent_after_retirement);
+                    }
+                    "unproven" => {
+                        assert!(result.is_err());
+                        assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+                        assert!(!session.recipe.source_cancellation_absent_after_retirement);
+                    }
+                    _ => unreachable!(),
                 }
-                assert_eq!(std::fs::read(&writer.path).unwrap(), before);
                 assert_eq!(session.recipe.source_authority_namespace, recorded);
                 assert_eq!(session.recipe.source_cancellation_settled, None);
             }
@@ -7860,11 +8020,15 @@ mod tests {
                                 )?;
                             }
                             "changed-namespace" => {
-                                return Ok(Some(SourceAuthorityNamespace::Legacy));
+                                return Ok(TerminalSourceCancellationObservation::Present(
+                                    SourceAuthorityNamespace::Legacy,
+                                ));
                             }
                             _ => unreachable!(),
                         }
-                        Ok(Some(SourceAuthorityNamespace::Current))
+                        Ok(TerminalSourceCancellationObservation::Present(
+                            SourceAuthorityNamespace::Current,
+                        ))
                     })
                     .await
                     .is_err(),
@@ -7978,6 +8142,7 @@ mod tests {
             "known-preparation",
             "pending",
             "settled",
+            "negative-proof",
             "no-source",
         ] {
             let (_directory, writer) = terminal_legacy_cancellation_fixture(None, false);
@@ -7990,12 +8155,18 @@ mod tests {
                 "known-preparation" => recipe.preparation_cancelled = true,
                 "pending" => recipe.source_cancellation_settled = Some(false),
                 "settled" => recipe.source_cancellation_settled = Some(true),
+                "negative-proof" => {
+                    recipe.source_cancellation_absent_after_retirement = true;
+                }
                 "no-source" => recipe.source_roots.clear(),
                 _ => unreachable!(),
             }
             writer
                 .set_recovery(serde_json::to_value(recipe).unwrap())
                 .unwrap();
+            if case == "negative-proof" {
+                writer.record_exit(EXIT_BUILD_ERROR).unwrap();
+            }
             let before = std::fs::read(&writer.path).unwrap();
             let mut session = RecoverySession {
                 recipe: load_recipe(&writer).unwrap(),
@@ -8090,8 +8261,13 @@ mod tests {
             recipe.retired = true;
             let mut contradictory = serde_json::to_value(recipe).unwrap();
             contradictory[key] = value;
+            let mut lease = writer.snapshot();
+            lease.recovery = Some(contradictory.clone());
             assert!(
-                !DurableLeaseWriter::cancellation_allows_retirement(&contradictory),
+                !DurableLeaseWriter::cancellation_allows_retirement(
+                    &lease,
+                    lease.recovery.as_ref().unwrap()
+                ),
                 "{key}"
             );
             writer.set_recovery(contradictory).unwrap();
@@ -8120,8 +8296,10 @@ mod tests {
             .set_recovery(serde_json::to_value(&recipe).unwrap())
             .unwrap();
         assert!(load_recipe(&writer).is_ok());
+        let lease = writer.snapshot();
         assert!(DurableLeaseWriter::cancellation_allows_retirement(
-            &writer.snapshot().recovery.unwrap()
+            &lease,
+            lease.recovery.as_ref().unwrap()
         ));
 
         // Ordinary legacy delivery has no cancellation-settlement obligation.
@@ -8135,9 +8313,76 @@ mod tests {
             .set_recovery(serde_json::to_value(recipe).unwrap())
             .unwrap();
         assert!(load_recipe(&writer).is_ok());
+        let lease = writer.snapshot();
         assert!(DurableLeaseWriter::cancellation_allows_retirement(
-            &writer.snapshot().recovery.unwrap()
+            &lease,
+            lease.recovery.as_ref().unwrap()
         ));
+    }
+
+    #[test]
+    fn cancellation_absence_requires_exact_failed_delivery_and_complete_retirement() {
+        let (_directory, writer) = terminal_legacy_cancellation_fixture(None, true);
+        let mut recipe = load_recipe(&writer).unwrap();
+        recipe.source_cancellation_absent_after_retirement = true;
+        writer
+            .set_recovery(serde_json::to_value(recipe).unwrap())
+            .unwrap();
+        let valid = load_recipe(&writer).unwrap();
+        assert!(valid.source_cancellation_absent_after_retirement);
+        assert!(rch_common::job_identity::local_terminal_settlement_candidate(&writer.snapshot()));
+
+        for case in [
+            "preparation-cancelled",
+            "unprepared",
+            "execution-not-started",
+            "settled-false",
+            "settled-true",
+            "returned-zero",
+            "returned-missing",
+            "sources-unreleased",
+            "tree-unretired",
+            "pair-unreleased",
+            "not-retired",
+            "no-source",
+            "lease-exit-missing",
+            "lease-exit-mismatch",
+        ] {
+            let (_directory, writer) = terminal_legacy_cancellation_fixture(None, true);
+            let mut recipe = load_recipe(&writer).unwrap();
+            recipe.source_cancellation_absent_after_retirement = true;
+            match case {
+                "preparation-cancelled" => recipe.preparation_cancelled = true,
+                "unprepared" => recipe.prepared = false,
+                "execution-not-started" => recipe.execution_started = false,
+                "settled-false" => recipe.source_cancellation_settled = Some(false),
+                "settled-true" => recipe.source_cancellation_settled = Some(true),
+                "returned-zero" => recipe.returned = Some(0),
+                "returned-missing" => recipe.returned = None,
+                "sources-unreleased" => recipe.sources_released = false,
+                "tree-unretired" => recipe.tree_retired = false,
+                "pair-unreleased" => recipe.pair_released = false,
+                "not-retired" => recipe.retired = false,
+                "no-source" => recipe.source_roots.clear(),
+                "lease-exit-missing" | "lease-exit-mismatch" => {}
+                _ => unreachable!(),
+            }
+            writer
+                .set_recovery(serde_json::to_value(recipe).unwrap())
+                .unwrap();
+            if case == "lease-exit-missing" {
+                writer.lease.lock().unwrap().exit_code = None;
+                writer.persist().unwrap();
+            } else if case == "lease-exit-mismatch" {
+                writer.lease.lock().unwrap().exit_code = Some(0);
+                writer.persist().unwrap();
+            }
+            assert!(load_recipe(&writer).is_err(), "{case}");
+            assert!(
+                !rch_common::job_identity::local_terminal_settlement_candidate(&writer.snapshot()),
+                "{case}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -18052,6 +18297,10 @@ func TestValue(t *testing.T) {{
             ("exit_code", serde_json::json!(0)),
             ("preparation_cancelled", serde_json::json!(true)),
             ("source_cancellation_settled", serde_json::json!(false)),
+            (
+                "source_cancellation_absent_after_retirement",
+                serde_json::json!(true),
+            ),
             ("tree_retired", serde_json::json!(true)),
             ("pair_released", serde_json::json!(true)),
             ("retired", serde_json::json!(true)),
@@ -18651,7 +18900,9 @@ esac
                 // Known cancellation was settled above. The common
                 // completion boundary still checks before daemon ACK.
                 session
-                    .discover_terminal_source_cancellation_with(async |_, _, _, _| Ok(None))
+                    .discover_terminal_source_cancellation_with(async |_, _, _, _| {
+                        Ok(TerminalSourceCancellationObservation::AbsentAfterRetirement)
+                    })
                     .await?;
                 session
                     .reconcile_source_cancellation_with(async |_, _, _| {
@@ -18673,6 +18924,10 @@ esac
             assert_eq!(
                 settled_recipe.source_cancellation_settled,
                 pending_cancellation.then_some(true)
+            );
+            assert_eq!(
+                settled_recipe.source_cancellation_absent_after_retirement,
+                !pending_cancellation
             );
         }
     }
